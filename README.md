@@ -76,11 +76,6 @@ module.exports = {
 | `*`            | 任意のキー 1 段にマッチ  | `*.description` |
 | `[]`           | 配列要素にマッチ         | `list[].name`   |
 
-- `steps[]` のように `[]` で終わる指定は、配列要素の scalar そのものに当たる。
-  ドットを含まない `steps[]` は、任意の深さの `steps` の配列要素に再帰マッチする。
-- `steps` だけでは配列要素に当たらない。配列要素を抽出するには `steps[]` と書く。
-- `list[]` は配列要素が mapping のとき、その中の値には当たらない。中の値は `list[].name` のように指定する。
-
 ### 抽出対象のスカラ
 
 - plain scalar / block scalar (`|-` など): 抽出する。
@@ -128,16 +123,17 @@ module.exports = {
 `files` の要素のフィールド。既定は `false` で、quoted scalar (`"..."`・`'...'`) を抽出しない。`true` にすると、値がインラインコードや記号で始まるため引用符で囲んだ値も検査の対象になる。
 
 ```yaml
-steps:
-  - ボタンをクリックする
-  - "`保存` ボタンをクリックする"
+first:
+  action: ボタンをクリックする
+second:
+  action: "`保存` ボタンをクリックする"
 ```
 
 ```js
 module.exports = {
   plugins: {
     "@ansanloms/textlint-plugin-yaml-keys": {
-      files: [{ keys: ["steps[]"], quoted: true }],
+      files: [{ keys: ["action"], quoted: true }],
     },
   },
 };

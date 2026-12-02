@@ -64,42 +64,6 @@ test("[].key は配列要素内のキーにマッチする", () => {
   assert.deepEqual(values(text, ["list[].name"]), ["a", "b"]);
 });
 
-test("key[] は配列要素の scalar にマッチする", () => {
-  const text = "steps:\n  - a\n  - b\n";
-  assert.deepEqual(values(text, ["steps[]"]), ["a", "b"]);
-});
-
-test("ドット無しの key[] は任意の深さの配列要素に再帰マッチする", () => {
-  const text = "steps:\n  - a\nnested:\n  steps:\n    - b\n";
-  assert.deepEqual(values(text, ["steps[]"]), ["a", "b"]);
-});
-
-test("ドット付きの a.b[] はルートからの完全一致のみ", () => {
-  const text = "a:\n  b:\n    - x\nb:\n  - y\n";
-  assert.deepEqual(values(text, ["a.b[]"]), ["x"]);
-});
-
-test("key[] は配列要素の mapping の中には当たらない", () => {
-  const text = "list:\n  - name: a\n  - b\n";
-  assert.deepEqual(values(text, ["list[]"]), ["b"]);
-});
-
-test("key だけでは配列要素に当たらない", () => {
-  assert.deepEqual(values("steps:\n  - a\n", ["steps"]), []);
-});
-
-test("配列要素の block scalar も行ごとの Str に分割する", () => {
-  const text = "steps:\n  - |-\n    line one\n    line two\n";
-  const strs = items(text, ["steps[]"]);
-  assert.deepEqual(
-    strs.map((s) => s.value),
-    ["line one", "line two"],
-  );
-  for (const s of strs) {
-    assert.equal(text.slice(s.range[0], s.range[1]), s.value);
-  }
-});
-
 test("マッチしないキーは空", () => {
   assert.deepEqual(values("title: hello\n", ["description"]), []);
 });
@@ -216,10 +180,11 @@ function quotedItems(text: string, keys: string[]): Str[] {
   );
 }
 
-test("quoted: true で plain と quoted の両方の配列要素を抽出する", () => {
-  const text = 'steps:\n  - ボタンをクリックする\n  - "`保存` ボタンをクリックする"\n';
+test("quoted: true で plain と quoted の両方の値を抽出する", () => {
+  const text =
+    'first:\n  action: ボタンをクリックする\nsecond:\n  action: "`保存` ボタンをクリックする"\n';
   assert.deepEqual(
-    quotedItems(text, ["steps[]"]).map((s) => s.value),
+    quotedItems(text, ["action"]).map((s) => s.value),
     ["ボタンをクリックする", "`保存` ボタンをクリックする"],
   );
 });
@@ -248,8 +213,8 @@ for (const [name, text] of [
 }
 
 test("quoted: true と markdown: true の組み合わせで inline code と Str の位置が源文に対応する", () => {
-  const text = 'steps:\n  - "`保存` ボタンをクリックする"\n';
-  const ast = quotedPreProcess(text, ["steps[]"], true);
+  const text = 'second:\n  action: "`保存` ボタンをクリックする"\n';
+  const ast = quotedPreProcess(text, ["action"], true);
   const para = ast.children[0];
   assert.equal(para.type, "Paragraph");
   const code = para.children.find((c) => c.type === "Code")!;
@@ -257,7 +222,7 @@ test("quoted: true と markdown: true の組み合わせで inline code と Str 
   const str = para.children.find((c) => c.type === "Str")!;
   assert.equal(text.slice(str.range[0], str.range[1]), " ボタンをクリックする");
   assert.equal(str.loc.start.line, 2);
-  assert.equal(str.loc.start.column, 9);
+  assert.equal(str.loc.start.column, 15);
 });
 
 test("postProcess は quoted scalar に掛かる fix だけを外す", () => {
