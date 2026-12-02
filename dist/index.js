@@ -116,15 +116,20 @@ const parseKeyPath = (pathStr) => {
     return { segments, recursive, pathString: pathStr };
 };
 const matchesAt = (matcher, currentPath) => {
+    // ドット無しの指定は、パスの末尾と照合する。`name` は末尾がそのキー、
+    // `name[]` は末尾がそのキーの配列の要素であるパスに当たる。
     if (matcher.recursive) {
-        if (matcher.segments.length !== 1) {
+        const [seg, item, ...rest] = matcher.segments;
+        if (!seg || seg.type !== "key" || rest.length > 0) {
             return false;
         }
-        const seg = matcher.segments[0];
-        if (seg.type !== "key") {
-            return false;
+        if (!item) {
+            return currentPath.length > 0 && currentPath[currentPath.length - 1] === seg.name;
         }
-        return currentPath.length > 0 && currentPath[currentPath.length - 1] === seg.name;
+        return (item.type === "arrayItem" &&
+            currentPath.length > 1 &&
+            currentPath[currentPath.length - 2] === seg.name &&
+            currentPath[currentPath.length - 1] === "[]");
     }
     if (currentPath.length !== matcher.segments.length) {
         return false;
@@ -246,7 +251,7 @@ const quotedInnerRange = (type, value, range, source) => {
     }
     return source.slice(start, end) === value ? [start, end] : undefined;
 };
-// 指定キーに当たった mapping の値が文字列の scalar なら、Str 群として収集する。
+// 指定キーに当たった値 (mapping の値または配列の要素) が文字列の scalar なら、Str 群として収集する。
 const collectScalar = (valueNode, ctx) => {
     const { lineCounter, collected, source } = ctx;
     if (!(isScalar(valueNode) && typeof valueNode.value === "string" && valueNode.range)) {
@@ -339,7 +344,12 @@ const walk = (node, currentPath, ctx) => {
     }
     else if (isSeq(node)) {
         for (const item of node.items) {
-            walk(item, [...currentPath, "[]"], ctx);
+            const itemPath = [...currentPath, "[]"];
+            // 要素がスカラなら、`steps[]` のように配列の要素を指す指定に当たるときに収集する。
+            if (matchers.some((m) => matchesAt(m, itemPath))) {
+                collectScalar(item, ctx);
+            }
+            walk(item, itemPath, ctx);
         }
     }
 };
