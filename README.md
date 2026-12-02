@@ -17,14 +17,15 @@ textlint の `Processor` プラグインとして動作する。`preProcess` で
 
 ## `files` オプション
 
-ファイルのパスごとに、抽出するキーと Markdown の扱いを切り替える。`files` は要素の配列で、各要素は `include`・`exclude`・`keys`・`markdown` を持てる。既定は `[]` で、どのファイルでも抽出しない。
+ファイルのパスごとに、抽出するキーと Markdown の扱いを切り替える。`files` は要素の配列で、各要素は `include`・`exclude`・`keys`・`markdown`・`quoted` を持てる。既定は `[]` で、どのファイルでも抽出しない。
 
-| フィールド | 既定   | 説明                                                             |
-| ---------- | ------ | ---------------------------------------------------------------- |
-| `include`  | 全件   | 対象にするパスの glob の配列。省略するとすべてのファイルに当たる |
-| `exclude`  | `[]`   | 対象から外すパスの glob の配列                                   |
-| `keys`     | `[]`   | 抽出する YAML キー (`keys` オプションの節を参照)                 |
-| `markdown` | `true` | 値を Markdown として解釈するか (`markdown` オプションの節を参照) |
+| フィールド | 既定    | 説明                                                             |
+| ---------- | ------- | ---------------------------------------------------------------- |
+| `include`  | 全件    | 対象にするパスの glob の配列。省略するとすべてのファイルに当たる |
+| `exclude`  | `[]`    | 対象から外すパスの glob の配列                                   |
+| `keys`     | `[]`    | 抽出する YAML キー (`keys` オプションの節を参照)                 |
+| `markdown` | `true`  | 値を Markdown として解釈するか (`markdown` オプションの節を参照) |
+| `quoted`   | `false` | quoted scalar も抽出するか (`quoted` オプションの節を参照)       |
 
 - ファイルは、`files` の先頭から見て最初に当たった要素 1 つだけで処理する。複数の要素に当たっても、後ろの要素は使わない。
 - 要素が当たる条件は、`include` が無いか、`include` のいずれかに一致し、かつ `exclude` のどれにも一致しないこと。
@@ -81,7 +82,7 @@ module.exports = {
   - block scalar は行ごとに別の Str ノードへ分割する。Str にインデントと
     末尾改行は含めない。textlint の fix が行頭の空白を消して YAML を壊さない
     ようにするため。
-- quoted scalar (`"..."`): fix の安全性を保証できないため除外する。
+- quoted scalar (`"..."`・`'...'`): 既定では除外する。`quoted: true` で抽出する (`quoted` オプションの節を参照)。
 
 ## `markdown` オプション
 
@@ -116,6 +117,36 @@ module.exports = {
   },
 };
 ```
+
+## `quoted` オプション
+
+`files` の要素のフィールド。既定は `false` で、quoted scalar (`"..."`・`'...'`) を抽出しない。`true` にすると、値がインラインコードや記号で始まるため引用符で囲んだ値も検査の対象になる。
+
+```yaml
+first:
+  action: ボタンをクリックする
+second:
+  action: "`保存` ボタンをクリックする"
+```
+
+```js
+module.exports = {
+  plugins: {
+    "@ansanloms/textlint-plugin-yaml-keys": {
+      files: [{ keys: ["action"], quoted: true }],
+    },
+  },
+};
+```
+
+- 抽出するのは、1 行に収まり、エスケープを含まない quoted scalar だけである。Str の range は引用符の内側を指す。
+- 次の quoted scalar は、値とファイル上の文字位置が対応しないため、`quoted: true` でも抽出しない。
+  - 二重引用符のエスケープ (`\"`・`\\`・`\n`・`\uXXXX` など) を含むもの
+  - 一重引用符のエスケープ (`''`) を含むもの
+  - 複数行にまたがるもの (行の折り返し、行末の `\` による継続)
+  - 空文字列
+- quoted scalar の中の指摘は報告するが、`--fix` では書き換えない。置換する文字列に引用符やバックスラッシュが入ると YAML を壊すため、quoted scalar に掛かる fix は全て外す。
+- `markdown` オプションと組み合わせられる。引用符の内側の値を Markdown として解釈する。
 
 ## 利用
 

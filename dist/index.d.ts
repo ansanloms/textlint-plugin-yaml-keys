@@ -3,6 +3,7 @@ interface FileEntry {
     exclude?: string[];
     keys?: string[];
     markdown?: boolean;
+    quoted?: boolean;
 }
 interface PluginOptions {
     files?: FileEntry[];
@@ -27,6 +28,7 @@ interface TxtNode {
 }
 declare class YamlKeysProcessor {
     private entries;
+    private quotedRanges;
     constructor(options?: PluginOptions);
     availableExtensions(): string[];
     private selectEntry;

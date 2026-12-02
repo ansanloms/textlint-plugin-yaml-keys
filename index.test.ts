@@ -169,6 +169,124 @@ test("quoted scalar は安全のため除外する", () => {
   assert.deepEqual(values('description: "hello"\n', ["description"]), []);
 });
 
+function quotedPreProcess(text: string, keys: string[], markdown = false): Ast {
+  const p = new Processor({ files: [{ keys, markdown, quoted: true }] });
+  return p.processor(".yaml").preProcess(text) as unknown as Ast;
+}
+
+function quotedItems(text: string, keys: string[]): Str[] {
+  return quotedPreProcess(text, keys).children.flatMap((p) =>
+    p.children.filter((c) => c.type === "Str"),
+  );
+}
+
+test("quoted: true で plain と quoted の両方の値を抽出する", () => {
+  const text =
+    'first:\n  action: ボタンをクリックする\nsecond:\n  action: "`保存` ボタンをクリックする"\n';
+  assert.deepEqual(
+    quotedItems(text, ["action"]).map((s) => s.value),
+    ["ボタンをクリックする", "`保存` ボタンをクリックする"],
+  );
+});
+
+test("quoted: true の Str は引用符の内側を range に持つ", () => {
+  for (const text of ['description: "hello world"\n', "description: 'hello world'\n"]) {
+    const it = quotedItems(text, ["description"])[0];
+    assert.equal(it.value, "hello world");
+    assert.equal(text.slice(it.range[0], it.range[1]), it.value);
+    assert.deepEqual(it.loc.start, { line: 1, column: 14 });
+    assert.deepEqual(it.loc.end, { line: 1, column: 25 });
+  }
+});
+
+for (const [name, text] of [
+  ["二重引用符のエスケープ", 'description: "a\\"b"\n'],
+  ["二重引用符の \\\\", 'description: "a\\\\b"\n'],
+  ["一重引用符の ''", "description: 'it''s'\n"],
+  ["複数行の折り返し", 'description: "a\n  b"\n'],
+  ["行末の \\ による継続", 'description: "a\\\n  b"\n'],
+  ["空文字列", 'description: ""\n'],
+] as const) {
+  test(`quoted: true でも値と源文が対応しない quoted scalar は除外する: ${name}`, () => {
+    assert.deepEqual(quotedItems(text, ["description"]), []);
+  });
+}
+
+test("quoted: true と markdown: true の組み合わせで inline code と Str の位置が源文に対応する", () => {
+  const text = 'second:\n  action: "`保存` ボタンをクリックする"\n';
+  const ast = quotedPreProcess(text, ["action"], true);
+  const para = ast.children[0];
+  assert.equal(para.type, "Paragraph");
+  const code = para.children.find((c) => c.type === "Code")!;
+  assert.equal(text.slice(code.range[0], code.range[1]), "`保存`");
+  const str = para.children.find((c) => c.type === "Str")!;
+  assert.equal(text.slice(str.range[0], str.range[1]), " ボタンをクリックする");
+  assert.equal(str.loc.start.line, 2);
+  assert.equal(str.loc.start.column, 15);
+});
+
+test("postProcess は quoted scalar に掛かる fix だけを外す", () => {
+  const text = 'a: plain\nb: "quoted"\n';
+  const p = new Processor({ files: [{ keys: ["a", "b"], markdown: false, quoted: true }] });
+  const { preProcess, postProcess } = p.processor(".yaml");
+  preProcess(text, "a.yaml");
+  const q = text.indexOf("quoted");
+  const messages = [
+    { message: "plain", fix: { range: [3, 8], text: "x" } },
+    { message: "inside", fix: { range: [q, q + 6], text: 'x"' } },
+    { message: "insert at inner start", fix: { range: [q, q], text: "x" } },
+    { message: "insert at inner end", fix: { range: [q + 6, q + 6], text: "x" } },
+    { message: "no fix" },
+  ];
+  const result = postProcess(messages, "a.yaml") as { messages: Array<Record<string, unknown>> };
+  assert.deepEqual(
+    result.messages.map((m) => [m.message, "fix" in m]),
+    [
+      ["plain", true],
+      ["inside", false],
+      ["insert at inner start", false],
+      ["insert at inner end", false],
+      ["no fix", false],
+    ],
+  );
+});
+
+test("preProcess と postProcess を別々の processor() から取り出しても fix を外す (textlint の lint の経路)", () => {
+  const text = 'b: "quoted"\n';
+  const p = new Processor({ files: [{ keys: ["b"], markdown: false, quoted: true }] });
+  p.processor(".yaml").preProcess(text, "a.yaml");
+  const messages = [{ message: "m", fix: { range: [4, 10], text: "x" } }];
+  const result = p.processor(".yaml").postProcess(messages, "a.yaml") as {
+    messages: Array<Record<string, unknown>>;
+  };
+  assert.equal("fix" in result.messages[0], false);
+});
+
+test("quoted scalar の区間はファイルごとに分けて持つ", () => {
+  const p = new Processor({ files: [{ keys: ["b"], markdown: false, quoted: true }] });
+  p.processor(".yaml").preProcess('b: "quoted"\n', "a.yaml");
+  p.processor(".yaml").preProcess("b: plain_text\n", "b.yaml");
+  const messages = [{ message: "m", fix: { range: [4, 10], text: "x" } }];
+  const a = p.processor(".yaml").postProcess(messages, "a.yaml") as {
+    messages: Array<Record<string, unknown>>;
+  };
+  const b = p.processor(".yaml").postProcess(messages, "b.yaml") as {
+    messages: Array<Record<string, unknown>>;
+  };
+  assert.equal("fix" in a.messages[0], false);
+  assert.equal("fix" in b.messages[0], true);
+});
+
+test("quoted 未指定なら postProcess は fix を外さない", () => {
+  const text = 'b: "quoted"\n';
+  const p = new Processor({ files: [{ keys: ["b"], markdown: false }] });
+  const { preProcess, postProcess } = p.processor(".yaml");
+  preProcess(text, "a.yaml");
+  const messages = [{ message: "m", fix: { range: [4, 10], text: "x" } }];
+  const result = postProcess(messages, "a.yaml") as { messages: Array<Record<string, unknown>> };
+  assert.equal("fix" in result.messages[0], true);
+});
+
 test("loc は 1 始まりの行と 0 始まりの列を持つ", () => {
   const text = "a: x\ndescription: hello\n";
   const loc = items(text, ["description"])[0].loc;
