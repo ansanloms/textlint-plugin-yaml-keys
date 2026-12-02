@@ -237,8 +237,23 @@ const convertMarkdownNode = (node, md, lineCounter, source) => {
     }
     return [converted];
 };
+// quoted scalar のうち、引用符の内側が値と一致するもの (1 行・エスケープ無し) の内側の区間を返す。
+// 一致しないもの (二重引用符のエスケープ、一重引用符の '' 、複数行の折り返し) は
+// 値と源文の文字位置が対応しないので undefined を返す。
+const quotedInnerRange = (type, value, range, source) => {
+    if (type !== "QUOTE_DOUBLE" && type !== "QUOTE_SINGLE") {
+        return undefined;
+    }
+    const start = range[0] + 1;
+    const end = range[1] - 1;
+    if (end <= start || value.includes("\n")) {
+        return undefined;
+    }
+    return source.slice(start, end) === value ? [start, end] : undefined;
+};
 // 指定キーに当たった値 (mapping の値または配列の要素) が文字列の scalar なら、Str 群として収集する。
-const collectScalar = (valueNode, lineCounter, collected, source) => {
+const collectScalar = (valueNode, ctx) => {
+    const { lineCounter, collected, source } = ctx;
     if (!(isScalar(valueNode) && typeof valueNode.value === "string" && valueNode.range)) {
         return;
     }
@@ -253,11 +268,27 @@ const collectScalar = (valueNode, lineCounter, collected, source) => {
     //   インデントを range に含めると、jtf-style 等の fix が行頭の空白を消して
     //   yaml を壊すため。末尾改行は block scalar の closing として構文上の意味を
     //   持つため value/range から除外し、fix の対象外にする。
-    // - quoted scalar 等の不一致ケース: range が引用符を含み value と一致しないため除外。
+    // - quoted scalar: range が引用符を含むため value と一致しない。quoted オプションが
+    //   有効なときに限り、引用符の内側が value と一致するもの (1 行・エスケープ無し) を
+    //   内側の区間で採用する。fix は postProcess で外す。
+    // - その他の不一致ケース: 除外。
     let strs = [];
     let md = null;
     const sourceSlice = source.slice(valueNode.range[0], valueNode.range[1]);
-    if (sourceSlice === valueNode.value) {
+    const inner = ctx.quoted
+        ? quotedInnerRange(valueNode.type, valueNode.value, valueNode.range, source)
+        : undefined;
+    if (inner) {
+        const [start, end] = inner;
+        strs.push(createStr(start, end, lineCounter, source));
+        md = {
+            text: valueNode.value,
+            map: (d) => start + d,
+            mapEnd: (d) => start + d,
+        };
+        ctx.quotedRanges.push(inner);
+    }
+    else if (sourceSlice === valueNode.value) {
         const offset = valueNode.range[0];
         strs.push(createStr(offset, valueNode.range[1], lineCounter, source));
         md = {
@@ -287,7 +318,8 @@ const collectScalar = (valueNode, lineCounter, collected, source) => {
         collected.push({ strs, md });
     }
 };
-const walk = (node, currentPath, matchers, lineCounter, collected, source) => {
+const walk = (node, currentPath, ctx) => {
+    const { matchers } = ctx;
     if (!node) {
         return;
     }
@@ -303,10 +335,10 @@ const walk = (node, currentPath, matchers, lineCounter, collected, source) => {
             const newPath = [...currentPath, keyName];
             // 複数の matcher が同じパスに当たっても、値は 1 回だけ収集する。
             if (matchers.some((m) => matchesAt(m, newPath))) {
-                collectScalar(valueNode, lineCounter, collected, source);
+                collectScalar(valueNode, ctx);
             }
             if (valueNode) {
-                walk(valueNode, newPath, matchers, lineCounter, collected, source);
+                walk(valueNode, newPath, ctx);
             }
         }
     }
@@ -315,14 +347,20 @@ const walk = (node, currentPath, matchers, lineCounter, collected, source) => {
             const itemPath = [...currentPath, "[]"];
             // 要素がスカラなら、`steps[]` のように配列の要素を指す指定に当たるときに収集する。
             if (matchers.some((m) => matchesAt(m, itemPath))) {
-                collectScalar(item, lineCounter, collected, source);
+                collectScalar(item, ctx);
             }
-            walk(item, itemPath, matchers, lineCounter, collected, source);
+            walk(item, itemPath, ctx);
         }
     }
 };
 class YamlKeysProcessor {
     entries;
+    // ファイルごとの、直近の preProcess で抽出した quoted scalar の内側の区間。
+    // textlint の lint では preProcess と postProcess を別々の processor() 呼び出しから取り出すため、
+    // processor() のクロージャではなくインスタンスに持つ。複数のファイルを並行して処理するので
+    // filePath をキーにする。--fix では fix を適用するたびに preProcess をやり直すので、
+    // 常に postProcess が受け取る messages の元になった解析結果を指す。
+    quotedRanges = new Map();
     constructor(options = {}) {
         const legacy = options;
         for (const name of ["keys", "markdown"]) {
@@ -335,6 +373,7 @@ class YamlKeysProcessor {
             exclude: compilePatterns(entry.exclude ?? []),
             matchers: (entry.keys ?? []).map(parseKeyPath),
             markdown: entry.markdown ?? true,
+            quoted: entry.quoted ?? false,
         }));
     }
     availableExtensions() {
@@ -366,12 +405,21 @@ class YamlKeysProcessor {
                     lineCounter,
                     keepSourceTokens: true,
                 });
-                const collected = [];
+                const ctx = {
+                    matchers,
+                    lineCounter,
+                    source: text,
+                    quoted: entry?.quoted ?? false,
+                    collected: [],
+                    quotedRanges: [],
+                };
                 for (const doc of docs) {
                     if (doc.contents) {
-                        walk(doc.contents, [], matchers, lineCounter, collected, text);
+                        walk(doc.contents, [], ctx);
                     }
                 }
+                const collected = ctx.collected;
+                this.quotedRanges.set(filePath, ctx.quotedRanges);
                 // markdown: true では scalar の値を markdown として解釈し、得た node 群を
                 // そのまま Document の子にする (scalar ごとの Paragraph で包まない)。
                 const children = markdown
@@ -396,10 +444,23 @@ class YamlKeysProcessor {
                 };
                 return document;
             },
-            postProcess: (messages, filePath) => ({
-                messages,
-                filePath: filePath ?? "<yaml>",
-            }),
+            // quoted scalar に掛かる fix は外す。置換文字列に引用符やバックスラッシュが入ると yaml を壊すため。
+            // 指摘そのものは残す。挿入 (幅 0) が引用符の内側の端に来る場合も外す。
+            postProcess: (messages, filePath) => {
+                const quotedRanges = this.quotedRanges.get(filePath) ?? [];
+                return {
+                    messages: messages.map((message) => {
+                        const fix = message.fix;
+                        if (!fix ||
+                            !quotedRanges.some(([start, end]) => fix.range[0] <= end && fix.range[1] >= start)) {
+                            return message;
+                        }
+                        const { fix: _fix, ...rest } = message;
+                        return rest;
+                    }),
+                    filePath: filePath ?? "<yaml>",
+                };
+            },
         };
     }
 }
