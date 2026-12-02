@@ -64,6 +64,67 @@ test("[].key は配列要素内のキーにマッチする", () => {
   assert.deepEqual(values(text, ["list[].name"]), ["a", "b"]);
 });
 
+test("key[] は配列の要素のスカラにマッチする", () => {
+  const text = "steps:\n  - ブラウザを開く\n  - ログイン画面が表示されることを確認する\n";
+  assert.deepEqual(values(text, ["steps[]"]), [
+    "ブラウザを開く",
+    "ログイン画面が表示されることを確認する",
+  ]);
+});
+
+test("ドット無しの key[] は任意の深さの配列の要素に再帰マッチする", () => {
+  const text = "steps:\n  - a\nnested:\n  steps:\n    - b\n";
+  assert.deepEqual(values(text, ["steps[]"]), ["a", "b"]);
+});
+
+test("ドット付きの a.b[] はルートからの完全一致のみ", () => {
+  const text = "a:\n  b:\n    - x\nb:\n  - y\n";
+  assert.deepEqual(values(text, ["a.b[]"]), ["x"]);
+});
+
+test("先頭がドットの .steps[] はルート直下の配列の要素だけにマッチする", () => {
+  const text = "steps:\n  - a\nnested:\n  steps:\n    - b\n";
+  assert.deepEqual(values(text, [".steps[]"]), ["a"]);
+});
+
+test("* を含む scenarios.*.steps[] は map の深い位置の配列の要素にマッチする", () => {
+  const text =
+    "scenarios:\n  login:\n    steps:\n      - a\n      - b\n  logout:\n    steps:\n      - c\n";
+  assert.deepEqual(values(text, ["scenarios.*.steps[]"]), ["a", "b", "c"]);
+});
+
+test("key[] は要素がスカラのものだけに当たり、map の要素の中には当たらない", () => {
+  const text = "list:\n  - name: a\n  - b\n";
+  assert.deepEqual(values(text, ["list[]"]), ["b"]);
+  assert.deepEqual(values(text, ["list[].name"]), ["a"]);
+});
+
+test("key だけでは配列の要素に当たらない", () => {
+  assert.deepEqual(values("steps:\n  - a\n", ["steps"]), []);
+});
+
+test("配列の要素の block scalar も行ごとの Str に分割する", () => {
+  const text = "steps:\n  - |-\n    line one\n    line two\n";
+  const strs = items(text, ["steps[]"]);
+  assert.deepEqual(
+    strs.map((s) => s.value),
+    ["line one", "line two"],
+  );
+  for (const s of strs) {
+    assert.equal(text.slice(s.range[0], s.range[1]), s.value);
+  }
+});
+
+test("配列の要素の loc は 0 始まりの列を持つ", () => {
+  const loc = items("steps:\n  - hello\n", ["steps[]"])[0].loc;
+  assert.deepEqual(loc.start, { line: 2, column: 4 });
+  assert.deepEqual(loc.end, { line: 2, column: 9 });
+});
+
+test("配列の quoted scalar の要素は除外する", () => {
+  assert.deepEqual(values('steps:\n  - "a"\n  - b\n', ["steps[]"]), ["b"]);
+});
+
 test("マッチしないキーは空", () => {
   assert.deepEqual(values("title: hello\n", ["description"]), []);
 });

@@ -75,6 +75,29 @@ module.exports = {
 | `*`            | 任意のキー 1 段にマッチ  | `*.description` |
 | `[]`           | 配列要素にマッチ         | `list[].name`   |
 
+- `[]` で終わる指定 (`steps[]`) は、配列の要素のスカラそのものに当たる。
+  - ドットを含まない `steps[]` は、任意の深さの `steps` の配列の要素に再帰マッチする。
+  - ドットを含む `a.steps[]`・`scenarios.*.steps[]` はルートからの完全一致のみ。ルート直下だけを指すには `.steps[]` と書く。
+- `steps` だけでは配列の要素に当たらない。配列の要素を抽出するには `steps[]` と書く。
+- 要素が map の場合、`list[]` はその中の値に当たらない。中の値は `list[].name` のように指定する。
+- 入れ子の配列 (`matrix[][]`) には対応していない。
+
+```yaml
+steps:
+  - ブラウザを開く
+  - ログイン画面が表示されることを確認する
+```
+
+```js
+module.exports = {
+  plugins: {
+    "@ansanloms/textlint-plugin-yaml-keys": {
+      files: [{ keys: ["steps[]"] }],
+    },
+  },
+};
+```
+
 ### 抽出対象のスカラ
 
 - plain scalar / block scalar (`|-` など): 抽出する。

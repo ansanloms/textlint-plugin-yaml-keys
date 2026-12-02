@@ -116,15 +116,20 @@ const parseKeyPath = (pathStr) => {
     return { segments, recursive, pathString: pathStr };
 };
 const matchesAt = (matcher, currentPath) => {
+    // ドット無しの指定は、パスの末尾と照合する。`name` は末尾がそのキー、
+    // `name[]` は末尾がそのキーの配列の要素であるパスに当たる。
     if (matcher.recursive) {
-        if (matcher.segments.length !== 1) {
+        const [seg, item, ...rest] = matcher.segments;
+        if (!seg || seg.type !== "key" || rest.length > 0) {
             return false;
         }
-        const seg = matcher.segments[0];
-        if (seg.type !== "key") {
-            return false;
+        if (!item) {
+            return currentPath.length > 0 && currentPath[currentPath.length - 1] === seg.name;
         }
-        return currentPath.length > 0 && currentPath[currentPath.length - 1] === seg.name;
+        return (item.type === "arrayItem" &&
+            currentPath.length > 1 &&
+            currentPath[currentPath.length - 2] === seg.name &&
+            currentPath[currentPath.length - 1] === "[]");
     }
     if (currentPath.length !== matcher.segments.length) {
         return false;
@@ -232,6 +237,56 @@ const convertMarkdownNode = (node, md, lineCounter, source) => {
     }
     return [converted];
 };
+// 指定キーに当たった値 (mapping の値または配列の要素) が文字列の scalar なら、Str 群として収集する。
+const collectScalar = (valueNode, lineCounter, collected, source) => {
+    if (!(isScalar(valueNode) && typeof valueNode.value === "string" && valueNode.range)) {
+        return;
+    }
+    // textlint の report index と fix の絶対 range は、Str.range[0] + 相対 index を
+    // 源文全体に対して解決して得られる (node.value / raw は位置計算に使われない)。
+    // ルールは getSource(node) = 源文.slice(range) を読むため、
+    // 全ての Str で source.slice(range) === value が成り立つ必要がある。
+    // 成り立たないと、置換が源文上の誤位置にマップされ yaml 構造を壊す。
+    // - plain scalar: range と value が一致するのでそのまま採用。
+    // - block scalar (|- など): srcToken から本体の offset と本体 source を取り、
+    //   行ごとに Str へ分割する。各 Str の range は行頭のインデントを除いた区間とする。
+    //   インデントを range に含めると、jtf-style 等の fix が行頭の空白を消して
+    //   yaml を壊すため。末尾改行は block scalar の closing として構文上の意味を
+    //   持つため value/range から除外し、fix の対象外にする。
+    // - quoted scalar 等の不一致ケース: range が引用符を含み value と一致しないため除外。
+    let strs = [];
+    let md = null;
+    const sourceSlice = source.slice(valueNode.range[0], valueNode.range[1]);
+    if (sourceSlice === valueNode.value) {
+        const offset = valueNode.range[0];
+        strs.push(createStr(offset, valueNode.range[1], lineCounter, source));
+        md = {
+            text: valueNode.value,
+            map: (d) => offset + d,
+            mapEnd: (d) => offset + d,
+        };
+    }
+    else {
+        const srcToken = valueNode.srcToken;
+        if (srcToken &&
+            srcToken.type === "block-scalar" &&
+            Array.isArray(srcToken.props) &&
+            srcToken.props.length > 0 &&
+            typeof srcToken.source === "string") {
+            const lastProp = srcToken.props[srcToken.props.length - 1];
+            const bodyStart = lastProp.offset + lastProp.source.length;
+            let body = srcToken.source;
+            while (body.endsWith("\n") || body.endsWith("\r")) {
+                body = body.slice(0, -1);
+            }
+            strs = createLineStrs(bodyStart, bodyStart + body.length, lineCounter, source, false);
+            md = createBlockMarkdownSource(srcToken, bodyStart, body);
+        }
+    }
+    if (strs.length > 0 && md) {
+        collected.push({ strs, md });
+    }
+};
 const walk = (node, currentPath, matchers, lineCounter, collected, source) => {
     if (!node) {
         return;
@@ -248,52 +303,7 @@ const walk = (node, currentPath, matchers, lineCounter, collected, source) => {
             const newPath = [...currentPath, keyName];
             // 複数の matcher が同じパスに当たっても、値は 1 回だけ収集する。
             if (matchers.some((m) => matchesAt(m, newPath))) {
-                if (isScalar(valueNode) && typeof valueNode.value === "string" && valueNode.range) {
-                    // textlint の report index と fix の絶対 range は、Str.range[0] + 相対 index を
-                    // 源文全体に対して解決して得られる (node.value / raw は位置計算に使われない)。
-                    // ルールは getSource(node) = 源文.slice(range) を読むため、
-                    // 全ての Str で source.slice(range) === value が成り立つ必要がある。
-                    // 成り立たないと、置換が源文上の誤位置にマップされ yaml 構造を壊す。
-                    // - plain scalar: range と value が一致するのでそのまま採用。
-                    // - block scalar (|- など): srcToken から本体の offset と本体 source を取り、
-                    //   行ごとに Str へ分割する。各 Str の range は行頭のインデントを除いた区間とする。
-                    //   インデントを range に含めると、jtf-style 等の fix が行頭の空白を消して
-                    //   yaml を壊すため。末尾改行は block scalar の closing として構文上の意味を
-                    //   持つため value/range から除外し、fix の対象外にする。
-                    // - quoted scalar 等の不一致ケース: range が引用符を含み value と一致しないため除外。
-                    let strs = [];
-                    let md = null;
-                    const sourceSlice = source.slice(valueNode.range[0], valueNode.range[1]);
-                    if (sourceSlice === valueNode.value) {
-                        const offset = valueNode.range[0];
-                        strs.push(createStr(offset, valueNode.range[1], lineCounter, source));
-                        md = {
-                            text: valueNode.value,
-                            map: (d) => offset + d,
-                            mapEnd: (d) => offset + d,
-                        };
-                    }
-                    else {
-                        const srcToken = valueNode.srcToken;
-                        if (srcToken &&
-                            srcToken.type === "block-scalar" &&
-                            Array.isArray(srcToken.props) &&
-                            srcToken.props.length > 0 &&
-                            typeof srcToken.source === "string") {
-                            const lastProp = srcToken.props[srcToken.props.length - 1];
-                            const bodyStart = lastProp.offset + lastProp.source.length;
-                            let body = srcToken.source;
-                            while (body.endsWith("\n") || body.endsWith("\r")) {
-                                body = body.slice(0, -1);
-                            }
-                            strs = createLineStrs(bodyStart, bodyStart + body.length, lineCounter, source, false);
-                            md = createBlockMarkdownSource(srcToken, bodyStart, body);
-                        }
-                    }
-                    if (strs.length > 0 && md) {
-                        collected.push({ strs, md });
-                    }
-                }
+                collectScalar(valueNode, lineCounter, collected, source);
             }
             if (valueNode) {
                 walk(valueNode, newPath, matchers, lineCounter, collected, source);
@@ -302,7 +312,12 @@ const walk = (node, currentPath, matchers, lineCounter, collected, source) => {
     }
     else if (isSeq(node)) {
         for (const item of node.items) {
-            walk(item, [...currentPath, "[]"], matchers, lineCounter, collected, source);
+            const itemPath = [...currentPath, "[]"];
+            // 要素がスカラなら、`steps[]` のように配列の要素を指す指定に当たるときに収集する。
+            if (matchers.some((m) => matchesAt(m, itemPath))) {
+                collectScalar(item, lineCounter, collected, source);
+            }
+            walk(item, itemPath, matchers, lineCounter, collected, source);
         }
     }
 };
