@@ -203,15 +203,22 @@ const parseKeyPath = (pathStr: string): KeyMatcher => {
 };
 
 const matchesAt = (matcher: KeyMatcher, currentPath: string[]): boolean => {
+  // ドット無しの指定は、パスの末尾と照合する。`name` は末尾がそのキー、
+  // `name[]` は末尾がそのキーの配列要素であるパスに当たる。
   if (matcher.recursive) {
-    if (matcher.segments.length !== 1) {
+    const [seg, item, ...rest] = matcher.segments;
+    if (!seg || seg.type !== "key" || rest.length > 0) {
       return false;
     }
-    const seg = matcher.segments[0];
-    if (seg.type !== "key") {
-      return false;
+    if (!item) {
+      return currentPath.length > 0 && currentPath[currentPath.length - 1] === seg.name;
     }
-    return currentPath.length > 0 && currentPath[currentPath.length - 1] === seg.name;
+    return (
+      item.type === "arrayItem" &&
+      currentPath.length > 1 &&
+      currentPath[currentPath.length - 2] === seg.name &&
+      currentPath[currentPath.length - 1] === "[]"
+    );
   }
   if (currentPath.length !== matcher.segments.length) {
     return false;
@@ -368,8 +375,76 @@ const quotedInnerRange = (
   return source.slice(start, end) === value ? [start, end] : undefined;
 };
 
+// 指定キーに当たった値 (mapping の値または配列要素) が文字列の scalar なら、Str 群として収集する。
+const collectScalar = (valueNode: Node | null, ctx: WalkContext): void => {
+  const { lineCounter, collected, source } = ctx;
+  if (!(isScalar(valueNode) && typeof valueNode.value === "string" && valueNode.range)) {
+    return;
+  }
+  // textlint の report index と fix の絶対 range は、Str.range[0] + 相対 index を
+  // 源文全体に対して解決して得られる (node.value / raw は位置計算に使われない)。
+  // ルールは getSource(node) = 源文.slice(range) を読むため、
+  // 全ての Str で source.slice(range) === value が成り立つ必要がある。
+  // 成り立たないと、置換が源文上の誤位置にマップされ yaml 構造を壊す。
+  // - plain scalar: range と value が一致するのでそのまま採用。
+  // - block scalar (|- など): srcToken から本体の offset と本体 source を取り、
+  //   行ごとに Str へ分割する。各 Str の range は行頭のインデントを除いた区間とする。
+  //   インデントを range に含めると、jtf-style 等の fix が行頭の空白を消して
+  //   yaml を壊すため。末尾改行は block scalar の closing として構文上の意味を
+  //   持つため value/range から除外し、fix の対象外にする。
+  // - quoted scalar: range が引用符を含むため value と一致しない。quoted オプションが
+  //   有効なときに限り、引用符の内側が value と一致するもの (1 行・エスケープ無し) を
+  //   内側の区間で採用する。fix は postProcess で外す。
+  // - その他の不一致ケース: 除外。
+  let strs: CollectedStr[] = [];
+  let md: MarkdownSource | null = null;
+  const sourceSlice = source.slice(valueNode.range[0], valueNode.range[1]);
+  const inner = ctx.quoted
+    ? quotedInnerRange(valueNode.type, valueNode.value, valueNode.range, source)
+    : undefined;
+  if (inner) {
+    const [start, end] = inner;
+    strs.push(createStr(start, end, lineCounter, source));
+    md = {
+      text: valueNode.value,
+      map: (d) => start + d,
+      mapEnd: (d) => start + d,
+    };
+    ctx.quotedRanges.push(inner);
+  } else if (sourceSlice === valueNode.value) {
+    const offset = valueNode.range[0];
+    strs.push(createStr(offset, valueNode.range[1], lineCounter, source));
+    md = {
+      text: valueNode.value,
+      map: (d) => offset + d,
+      mapEnd: (d) => offset + d,
+    };
+  } else {
+    const srcToken = (valueNode as unknown as { srcToken?: BlockScalarToken }).srcToken;
+    if (
+      srcToken &&
+      srcToken.type === "block-scalar" &&
+      Array.isArray(srcToken.props) &&
+      srcToken.props.length > 0 &&
+      typeof srcToken.source === "string"
+    ) {
+      const lastProp = srcToken.props[srcToken.props.length - 1];
+      const bodyStart = lastProp.offset + lastProp.source.length;
+      let body = srcToken.source;
+      while (body.endsWith("\n") || body.endsWith("\r")) {
+        body = body.slice(0, -1);
+      }
+      strs = createLineStrs(bodyStart, bodyStart + body.length, lineCounter, source, false);
+      md = createBlockMarkdownSource(srcToken, bodyStart, body);
+    }
+  }
+  if (strs.length > 0 && md) {
+    collected.push({ strs, md });
+  }
+};
+
 const walk = (node: Node | null, currentPath: string[], ctx: WalkContext): void => {
-  const { matchers, lineCounter, collected, source } = ctx;
+  const { matchers } = ctx;
   if (!node) {
     return;
   }
@@ -386,68 +461,7 @@ const walk = (node: Node | null, currentPath: string[], ctx: WalkContext): void 
       const newPath = [...currentPath, keyName];
       // 複数の matcher が同じパスに当たっても、値は 1 回だけ収集する。
       if (matchers.some((m) => matchesAt(m, newPath))) {
-        if (isScalar(valueNode) && typeof valueNode.value === "string" && valueNode.range) {
-          // textlint の report index と fix の絶対 range は、Str.range[0] + 相対 index を
-          // 源文全体に対して解決して得られる (node.value / raw は位置計算に使われない)。
-          // ルールは getSource(node) = 源文.slice(range) を読むため、
-          // 全ての Str で source.slice(range) === value が成り立つ必要がある。
-          // 成り立たないと、置換が源文上の誤位置にマップされ yaml 構造を壊す。
-          // - plain scalar: range と value が一致するのでそのまま採用。
-          // - block scalar (|- など): srcToken から本体の offset と本体 source を取り、
-          //   行ごとに Str へ分割する。各 Str の range は行頭のインデントを除いた区間とする。
-          //   インデントを range に含めると、jtf-style 等の fix が行頭の空白を消して
-          //   yaml を壊すため。末尾改行は block scalar の closing として構文上の意味を
-          //   持つため value/range から除外し、fix の対象外にする。
-          // - quoted scalar: range が引用符を含むため value と一致しない。quoted オプションが
-          //   有効なときに限り、引用符の内側が value と一致するもの (1 行・エスケープ無し) を
-          //   内側の区間で採用する。fix は postProcess で外す。
-          // - その他の不一致ケース: 除外。
-          let strs: CollectedStr[] = [];
-          let md: MarkdownSource | null = null;
-          const sourceSlice = source.slice(valueNode.range[0], valueNode.range[1]);
-          const inner = ctx.quoted
-            ? quotedInnerRange(valueNode.type, valueNode.value, valueNode.range, source)
-            : undefined;
-          if (inner) {
-            const [start, end] = inner;
-            strs.push(createStr(start, end, lineCounter, source));
-            md = {
-              text: valueNode.value,
-              map: (d) => start + d,
-              mapEnd: (d) => start + d,
-            };
-            ctx.quotedRanges.push(inner);
-          } else if (sourceSlice === valueNode.value) {
-            const offset = valueNode.range[0];
-            strs.push(createStr(offset, valueNode.range[1], lineCounter, source));
-            md = {
-              text: valueNode.value,
-              map: (d) => offset + d,
-              mapEnd: (d) => offset + d,
-            };
-          } else {
-            const srcToken = (valueNode as unknown as { srcToken?: BlockScalarToken }).srcToken;
-            if (
-              srcToken &&
-              srcToken.type === "block-scalar" &&
-              Array.isArray(srcToken.props) &&
-              srcToken.props.length > 0 &&
-              typeof srcToken.source === "string"
-            ) {
-              const lastProp = srcToken.props[srcToken.props.length - 1];
-              const bodyStart = lastProp.offset + lastProp.source.length;
-              let body = srcToken.source;
-              while (body.endsWith("\n") || body.endsWith("\r")) {
-                body = body.slice(0, -1);
-              }
-              strs = createLineStrs(bodyStart, bodyStart + body.length, lineCounter, source, false);
-              md = createBlockMarkdownSource(srcToken, bodyStart, body);
-            }
-          }
-          if (strs.length > 0 && md) {
-            collected.push({ strs, md });
-          }
-        }
+        collectScalar(valueNode, ctx);
       }
       if (valueNode) {
         walk(valueNode, newPath, ctx);
@@ -455,13 +469,23 @@ const walk = (node: Node | null, currentPath: string[], ctx: WalkContext): void 
     }
   } else if (isSeq(node)) {
     for (const item of node.items as Node[]) {
-      walk(item, [...currentPath, "[]"], ctx);
+      const itemPath = [...currentPath, "[]"];
+      if (matchers.some((m) => matchesAt(m, itemPath))) {
+        collectScalar(item, ctx);
+      }
+      walk(item, itemPath, ctx);
     }
   }
 };
 
 class YamlKeysProcessor {
   private entries: CompiledEntry[];
+  // ファイルごとの、直近の preProcess で抽出した quoted scalar の内側の区間。
+  // textlint の lint では preProcess と postProcess を別々の processor() 呼び出しから取り出すため、
+  // processor() のクロージャではなくインスタンスに持つ。複数のファイルを並行して処理するので
+  // filePath をキーにする。--fix では fix を適用するたびに preProcess をやり直すので、
+  // 常に postProcess が受け取る messages の元になった解析結果を指す。
+  private quotedRanges = new Map<string | undefined, [number, number][]>();
 
   constructor(options: PluginOptions = {}) {
     const legacy = options as Record<string, unknown>;
@@ -502,10 +526,6 @@ class YamlKeysProcessor {
   }
 
   processor(_ext: string) {
-    // 直近の preProcess で抽出した quoted scalar の内側の区間。
-    // textlint は 1 回の processor() から得た preProcess / postProcess を対にして使い、
-    // --fix では fix を適用するたびに preProcess をやり直すので、常に直前の解析結果を指す。
-    let quotedRanges: [number, number][] = [];
     return {
       preProcess: (text: string, filePath?: string) => {
         const entry = this.selectEntry(filePath);
@@ -531,7 +551,7 @@ class YamlKeysProcessor {
           }
         }
         const collected = ctx.collected;
-        quotedRanges = ctx.quotedRanges;
+        this.quotedRanges.set(filePath, ctx.quotedRanges);
         // markdown: true では scalar の値を markdown として解釈し、得た node 群を
         // そのまま Document の子にする (scalar ごとの Paragraph で包まない)。
         const children: TxtNode[] = markdown
@@ -562,20 +582,23 @@ class YamlKeysProcessor {
       },
       // quoted scalar に掛かる fix は外す。置換文字列に引用符やバックスラッシュが入ると yaml を壊すため。
       // 指摘そのものは残す。挿入 (幅 0) が引用符の内側の端に来る場合も外す。
-      postProcess: (messages: unknown[], filePath?: string) => ({
-        messages: messages.map((message) => {
-          const fix = (message as { fix?: { range: [number, number] } }).fix;
-          if (
-            !fix ||
-            !quotedRanges.some(([start, end]) => fix.range[0] <= end && fix.range[1] >= start)
-          ) {
-            return message;
-          }
-          const { fix: _fix, ...rest } = message as Record<string, unknown>;
-          return rest;
-        }),
-        filePath: filePath ?? "<yaml>",
-      }),
+      postProcess: (messages: unknown[], filePath?: string) => {
+        const quotedRanges = this.quotedRanges.get(filePath) ?? [];
+        return {
+          messages: messages.map((message) => {
+            const fix = (message as { fix?: { range: [number, number] } }).fix;
+            if (
+              !fix ||
+              !quotedRanges.some(([start, end]) => fix.range[0] <= end && fix.range[1] >= start)
+            ) {
+              return message;
+            }
+            const { fix: _fix, ...rest } = message as Record<string, unknown>;
+            return rest;
+          }),
+          filePath: filePath ?? "<yaml>",
+        };
+      },
     };
   }
 }
