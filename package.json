@@ -34,14 +34,14 @@
     "fix": "oxlint --fix && oxfmt"
   },
   "dependencies": {
-    "@textlint/markdown-to-ast": "16.1.1",
+    "@textlint/markdown-to-ast": "16.1.4",
     "minimatch": "11.0.9",
     "yaml": "2.9.1"
   },
   "devDependencies": {
-    "@types/node": "24.19.2",
-    "oxfmt": "0.79.0",
-    "oxlint": "1.94.0",
+    "@types/node": "24.19.4",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
     "typescript": "7.0.2"
   }
 }
