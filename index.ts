@@ -62,6 +62,12 @@ interface MarkdownSource {
   text: string;
   map: (d: number) => number;
   mapEnd: (d: number) => number;
+  // quoted のときだけ持つ。値の文字が源文にそのまま現れる区間の列。Str はこの区間からだけ作る。
+  verbatim?: [number, number][];
+  // quoted のときだけ持つ。源文の [s, e) が担う値の部分文字列。Break の value に使う。
+  gapValue?: (s: number, e: number) => string;
+  // quoted のときだけ持つ。引用符の内側の [start, end)。Paragraph はこの全体を覆う。
+  inner?: [number, number];
 }
 
 // 1 つの scalar から得た Str 群 (block scalar は行ごとに複数になる) と、
@@ -153,24 +159,43 @@ const createLineStrs = (
 // sentence-splitter は Paragraph.raw を Paragraph.range[0] から走査し、
 // いずれの子の range にも覆われない offset で走査を打ち切る。
 // そのため行間 (改行 + インデント) を Break で覆い、後続の行が検査から落ちないようにする。
-const fillGaps = (children: TxtNode[], lineCounter: LineCounter, source: string): TxtNode[] => {
+// gapValue があれば、Break の value は隙間が担う値の部分文字列にする (quoted のエスケープ用)。
+// inner があれば、その両端と子の間の隙間も Break で埋める。
+const fillGaps = (
+  children: TxtNode[],
+  lineCounter: LineCounter,
+  source: string,
+  gapValue?: (s: number, e: number) => string,
+  inner?: [number, number],
+): TxtNode[] => {
   const out: TxtNode[] = [];
+  const pushBreak = (s: number, e: number): void => {
+    const raw = source.slice(s, e);
+    out.push({
+      type: "Break",
+      // textlint-util-to-string は node.value を文字列化に使うため、value は改行だけにする。
+      // インデント等を含めると sentence-length 等が文字数に数えてしまう。
+      // 位置計算に使われる raw / range は源文のまま保つ。
+      // gapValue がある (quoted) ときは、隙間が値の一部 (デコード後の文字) を担うのでそれを使う。
+      value: gapValue ? gapValue(s, e) : raw.replace(/[^\n]/g, ""),
+      raw,
+      range: [s, e],
+      loc: createLoc(lineCounter, s, e),
+    });
+  };
+  if (inner && children.length > 0 && inner[0] < children[0].range[0]) {
+    pushBreak(inner[0], children[0].range[0]);
+  }
   for (const child of children) {
     const prev = out[out.length - 1];
     if (prev && prev.range[1] < child.range[0]) {
-      const raw = source.slice(prev.range[1], child.range[0]);
-      out.push({
-        type: "Break",
-        // textlint-util-to-string は node.value を文字列化に使うため、value は改行だけにする。
-        // インデント等を含めると sentence-length 等が文字数に数えてしまう。
-        // 位置計算に使われる raw / range は源文のまま保つ。
-        value: raw.replace(/[^\n]/g, ""),
-        raw,
-        range: [prev.range[1], child.range[0]],
-        loc: createLoc(lineCounter, prev.range[1], child.range[0]),
-      });
+      pushBreak(prev.range[1], child.range[0]);
     }
     out.push(child);
+  }
+  const last = children[children.length - 1];
+  if (inner && last && last.range[1] < inner[1]) {
+    pushBreak(last.range[1], inner[1]);
   }
   return out;
 };
@@ -351,29 +376,195 @@ interface WalkContext {
   source: string;
   // quoted scalar も抽出するか。
   quoted: boolean;
+  // markdown オプションが有効か。quoted の抽出範囲を決めるのに使う。
+  markdown: boolean;
   collected: CollectedItem[];
   // 抽出した quoted scalar の、引用符の内側の区間。postProcess で fix を外すのに使う。
   quotedRanges: [number, number][];
 }
 
-// quoted scalar のうち、引用符の内側が値と一致するもの (1 行・エスケープ無し) の内側の区間を返す。
-// 一致しないもの (二重引用符のエスケープ、一重引用符の '' 、複数行の折り返し) は
-// 値と源文の文字位置が対応しないので undefined を返す。
-const quotedInnerRange = (
+// 引用符の内側を解いた値と、値の 1 文字 (UTF-16 の 1 単位) ごとの源文上の区間。
+// 1 つのエスケープから生じた文字は、すべてエスケープ全体の区間を持つ。
+interface DecodedQuoted {
+  value: string;
+  starts: number[]; // value[i] の源文上の開始 offset (単調非減少)
+  ends: number[]; // value[i] の源文上の終了 offset
+}
+
+// yaml 2.9.1 の resolve-flow-scalar.js (doubleQuotedValue の escapeCodes・parseCharCode) と同じ対応。
+const escapeCodes: Record<string, string> = {
+  "0": "\0",
+  a: "\x07",
+  b: "\b",
+  e: "\x1b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+  N: "\u0085",
+  _: "\u00a0",
+  L: "\u2028",
+  P: "\u2029",
+  " ": " ",
+  '"': '"',
+  "/": "/",
+  "\\": "\\",
+  "\t": "\t",
+};
+
+// 引用符の内側 [innerStart, innerEnd) を解く。1 行の値だけを扱い、改行を含む値と
+// 不正なエスケープは undefined を返す (呼び出し側は抽出しない)。
+const decodeQuoted = (
   type: string | undefined,
-  value: string,
-  range: [number, number, number],
   source: string,
-): [number, number] | undefined => {
+  innerStart: number,
+  innerEnd: number,
+): DecodedQuoted | undefined => {
   if (type !== "QUOTE_DOUBLE" && type !== "QUOTE_SINGLE") {
     return undefined;
   }
-  const start = range[0] + 1;
-  const end = range[1] - 1;
-  if (end <= start || value.includes("\n")) {
+  const double = type === "QUOTE_DOUBLE";
+  let value = "";
+  const starts: number[] = [];
+  const ends: number[] = [];
+  const push = (chars: string, start: number, end: number): void => {
+    for (let k = 0; k < chars.length; k++) {
+      starts.push(start);
+      ends.push(end);
+    }
+    value += chars;
+  };
+  let i = innerStart;
+  while (i < innerEnd) {
+    const ch = source[i];
+    if (ch === "\n" || ch === "\r") {
+      return undefined;
+    }
+    if (!double) {
+      if (ch === "'") {
+        if (source[i + 1] !== "'" || i + 2 > innerEnd) {
+          return undefined;
+        }
+        push("'", i, i + 2);
+        i += 2;
+      } else {
+        push(ch, i, i + 1);
+        i++;
+      }
+      continue;
+    }
+    if (ch !== "\\") {
+      push(ch, i, i + 1);
+      i++;
+      continue;
+    }
+    const next = source[i + 1];
+    if (i + 1 >= innerEnd) {
+      return undefined;
+    }
+    const cc = escapeCodes[next];
+    if (cc !== undefined) {
+      push(cc, i, i + 2);
+      i += 2;
+    } else if (next === "x" || next === "u" || next === "U") {
+      const length = next === "x" ? 2 : next === "u" ? 4 : 8;
+      const hex = source.slice(i + 2, i + 2 + length);
+      if (i + 2 + length > innerEnd || !/^[0-9a-fA-F]+$/.test(hex) || hex.length !== length) {
+        return undefined;
+      }
+      const code = parseInt(hex, 16);
+      if (code > 0x10ffff) {
+        return undefined;
+      }
+      push(String.fromCodePoint(code), i, i + 2 + length);
+      i += 2 + length;
+    } else {
+      return undefined;
+    }
+  }
+  return { value, starts, ends };
+};
+
+// 解いた値から、markdown オプション用の対応表と、Str にする区間 (verbatim) を作る。
+const createQuotedMarkdownSource = (
+  dec: DecodedQuoted,
+  source: string,
+  innerStart: number,
+  innerEnd: number,
+): MarkdownSource => {
+  const { value, starts, ends } = dec;
+  const verbatim: [number, number][] = [];
+  let runStart = -1;
+  for (let i = 0; i <= value.length; i++) {
+    const ok =
+      i < value.length &&
+      ends[i] - starts[i] === 1 &&
+      source[starts[i]] === value[i] &&
+      value[i] !== "\n" &&
+      value[i] !== "\r";
+    if (ok && runStart < 0) {
+      runStart = i;
+    } else if (!ok && runStart >= 0) {
+      verbatim.push([starts[runStart], ends[i - 1]]);
+      runStart = -1;
+    }
+  }
+  const map = (d: number): number => (d < value.length ? starts[d] : innerEnd);
+  const mapEnd = (d: number): number => (d > 0 ? ends[Math.min(d, value.length) - 1] : map(0));
+  const gapValue = (s: number, e: number): string => {
+    // starts は単調非減少なので、s 以上になる最初の添字から、e に収まる間だけ切り出す。
+    let lo = 0;
+    let hi = value.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (starts[mid] < s) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    let end = lo;
+    while (end < value.length && ends[end] <= e) {
+      end++;
+    }
+    return value.slice(lo, end);
+  };
+  return { text: value, map, mapEnd, verbatim, gapValue, inner: [innerStart, innerEnd] };
+};
+
+// 型が quoted で、range の両端が引用符であれば解いて、自前のデコード結果が yaml の値と
+// 一致するときだけ Str 群と対応表にする。一致しない・Str が 0 個になるものは抽出しない。
+// markdown 有効時の対応は未実装なので、恒等でない値 (エスケープ・'') は抽出しない。
+const collectQuoted = (
+  valueNode: { type?: string; value: string; range: readonly number[] },
+  ctx: WalkContext,
+): CollectedItem | undefined => {
+  const { source, lineCounter } = ctx;
+  const quote = valueNode.type === "QUOTE_DOUBLE" ? '"' : "'";
+  const start = valueNode.range[0] + 1;
+  const end = valueNode.range[1] - 1;
+  if (
+    end <= start ||
+    source[valueNode.range[0]] !== quote ||
+    source[valueNode.range[1] - 1] !== quote
+  ) {
     return undefined;
   }
-  return source.slice(start, end) === value ? [start, end] : undefined;
+  const dec = decodeQuoted(valueNode.type, source, start, end);
+  if (!dec || dec.value !== valueNode.value) {
+    return undefined;
+  }
+  if (ctx.markdown && source.slice(start, end) !== dec.value) {
+    return undefined;
+  }
+  const md = createQuotedMarkdownSource(dec, source, start, end);
+  const strs = md.verbatim!.map(([s, e]) => createStr(s, e, lineCounter, source));
+  if (strs.length === 0) {
+    return undefined;
+  }
+  ctx.quotedRanges.push([start, end]);
+  return { strs, md };
 };
 
 // 指定キーに当たった値 (mapping の値または配列の要素) が文字列の scalar なら、Str 群として収集する。
@@ -394,24 +585,18 @@ const collectScalar = (valueNode: Node | null, ctx: WalkContext): void => {
   //   yaml を壊すため。末尾改行は block scalar の closing として構文上の意味を
   //   持つため value/range から除外し、fix の対象外にする。
   // - quoted scalar: range が引用符を含むため value と一致しない。quoted オプションが
-  //   有効なときに限り、引用符の内側が value と一致するもの (1 行・エスケープ無し) を
-  //   内側の区間で採用する。fix は postProcess で外す。
+  //   有効なときに限り、引用符の内側を解いて (decodeQuoted)、値の文字が源文にそのまま
+  //   現れる区間だけを Str にする。エスケープや '' は (先頭・末尾も) Break になる。fix は postProcess で外す。
   // - その他の不一致ケース: 除外。
   let strs: CollectedStr[] = [];
   let md: MarkdownSource | null = null;
   const sourceSlice = source.slice(valueNode.range[0], valueNode.range[1]);
-  const inner = ctx.quoted
-    ? quotedInnerRange(valueNode.type, valueNode.value, valueNode.range, source)
-    : undefined;
-  if (inner) {
-    const [start, end] = inner;
-    strs.push(createStr(start, end, lineCounter, source));
-    md = {
-      text: valueNode.value,
-      map: (d) => start + d,
-      mapEnd: (d) => start + d,
-    };
-    ctx.quotedRanges.push(inner);
+  const quotedItem =
+    ctx.quoted && (valueNode.type === "QUOTE_DOUBLE" || valueNode.type === "QUOTE_SINGLE")
+      ? collectQuoted({ type: valueNode.type, value: valueNode.value, range: valueNode.range }, ctx)
+      : undefined;
+  if (quotedItem) {
+    ({ strs, md } = quotedItem);
   } else if (sourceSlice === valueNode.value) {
     const offset = valueNode.range[0];
     strs.push(createStr(offset, valueNode.range[1], lineCounter, source));
@@ -556,6 +741,7 @@ class YamlKeysProcessor {
           lineCounter,
           source: text,
           quoted: entry?.quoted ?? false,
+          markdown,
           collected: [],
           quotedRanges: [],
         };
@@ -574,8 +760,8 @@ class YamlKeysProcessor {
                 convertMarkdownNode(c, md, lineCounter, text),
               ),
             )
-          : collected.map(({ strs }) => {
-              const kids = fillGaps(strs, lineCounter, text);
+          : collected.map(({ strs, md }) => {
+              const kids = fillGaps(strs, lineCounter, text, md.gapValue, md.inner);
               const range: [number, number] = [kids[0].range[0], kids[kids.length - 1].range[1]];
               return {
                 type: "Paragraph",
