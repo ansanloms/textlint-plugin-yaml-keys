@@ -383,159 +383,69 @@ interface WalkContext {
   quotedRanges: [number, number][];
 }
 
-// 引用符の内側を解いた値と、値の 1 文字 (UTF-16 の 1 単位) ごとの源文上の区間。
-// 1 つのエスケープから生じた文字は、すべてエスケープ全体の区間を持つ。
-interface DecodedQuoted {
+// 引用符の内側を、源文の区間とデコード後の文字列の組に分けたもの。
+// verbatim は、値の文字が源文にそのまま現れる区間 (Str にする)。エスケープは Break になる。
+interface QuotedSegment {
+  start: number;
+  end: number;
   value: string;
-  starts: number[]; // value[i] の源文上の開始 offset (単調非減少)
-  ends: number[]; // value[i] の源文上の終了 offset
+  verbatim: boolean;
 }
 
-// yaml 2.9.1 の resolve-flow-scalar.js (doubleQuotedValue の escapeCodes・parseCharCode) と同じ対応。
-const escapeCodes: Record<string, string> = {
-  "0": "\0",
-  a: "\x07",
+const jsonEscapes: Record<string, string> = {
+  '"': '"',
+  "\\": "\\",
+  "/": "/",
   b: "\b",
-  e: "\x1b",
   f: "\f",
   n: "\n",
   r: "\r",
   t: "\t",
-  v: "\v",
-  N: "\u0085",
-  _: "\u00a0",
-  L: "\u2028",
-  P: "\u2029",
-  " ": " ",
-  '"': '"',
-  "/": "/",
-  "\\": "\\",
-  "\t": "\t",
 };
 
-// 引用符の内側 [innerStart, innerEnd) を解く。1 行の値だけを扱い、改行を含む値と
-// 不正なエスケープは undefined を返す (呼び出し側は抽出しない)。
-const decodeQuoted = (
-  type: string | undefined,
-  source: string,
-  innerStart: number,
-  innerEnd: number,
-): DecodedQuoted | undefined => {
-  if (type !== "QUOTE_DOUBLE" && type !== "QUOTE_SINGLE") {
-    return undefined;
+// 二重引用符の内側 (源文上の offset から始まる 1 行) を区間に分ける。
+// 扱うのは JSON の文字列が使うエスケープだけで、それ以外 (\x・\U・\0 等) は抽出しない。
+// yaml の独自エスケープまで解くと、yaml との対応表を自前で抱えることになるため。
+const decodeQuoted = (inner: string, offset: number): QuotedSegment[] | undefined => {
+  const token = /([^\\\r\n]+)|\\(["\\/bfnrt])|\\u([0-9a-fA-F]{4})/y;
+  const segments: QuotedSegment[] = [];
+  while (token.lastIndex < inner.length) {
+    const from = token.lastIndex;
+    const m = token.exec(inner);
+    if (!m) {
+      return undefined;
+    }
+    const verbatim = m[1] !== undefined;
+    const value = verbatim ? m[1] : (jsonEscapes[m[2]] ?? String.fromCharCode(parseInt(m[3], 16)));
+    segments.push({ start: offset + from, end: offset + token.lastIndex, value, verbatim });
   }
-  const double = type === "QUOTE_DOUBLE";
-  let value = "";
-  const starts: number[] = [];
-  const ends: number[] = [];
-  const push = (chars: string, start: number, end: number): void => {
-    for (let k = 0; k < chars.length; k++) {
-      starts.push(start);
-      ends.push(end);
-    }
-    value += chars;
-  };
-  let i = innerStart;
-  while (i < innerEnd) {
-    const ch = source[i];
-    if (ch === "\n" || ch === "\r") {
-      return undefined;
-    }
-    if (!double) {
-      if (ch === "'") {
-        if (source[i + 1] !== "'" || i + 2 > innerEnd) {
-          return undefined;
-        }
-        push("'", i, i + 2);
-        i += 2;
-      } else {
-        push(ch, i, i + 1);
-        i++;
-      }
-      continue;
-    }
-    if (ch !== "\\") {
-      push(ch, i, i + 1);
-      i++;
-      continue;
-    }
-    const next = source[i + 1];
-    if (i + 1 >= innerEnd) {
-      return undefined;
-    }
-    const cc = escapeCodes[next];
-    if (cc !== undefined) {
-      push(cc, i, i + 2);
-      i += 2;
-    } else if (next === "x" || next === "u" || next === "U") {
-      const length = next === "x" ? 2 : next === "u" ? 4 : 8;
-      const hex = source.slice(i + 2, i + 2 + length);
-      if (i + 2 + length > innerEnd || !/^[0-9a-fA-F]+$/.test(hex) || hex.length !== length) {
-        return undefined;
-      }
-      const code = parseInt(hex, 16);
-      if (code > 0x10ffff) {
-        return undefined;
-      }
-      push(String.fromCodePoint(code), i, i + 2 + length);
-      i += 2 + length;
-    } else {
-      return undefined;
-    }
-  }
-  return { value, starts, ends };
+  return segments;
 };
 
-// 解いた値から、markdown オプション用の対応表と、Str にする区間 (verbatim) を作る。
+// 区間の列から、markdown オプション用の対応表と、Str にする区間 (verbatim) を作る。
+// map / mapEnd は恒等 (inner の offset に d を足すだけ)。markdown 有効時は値が源文と
+// 一致するものしか抽出しないので、エスケープのある値では呼ばれない。
 const createQuotedMarkdownSource = (
-  dec: DecodedQuoted,
-  source: string,
+  segments: QuotedSegment[],
   innerStart: number,
   innerEnd: number,
-): MarkdownSource => {
-  const { value, starts, ends } = dec;
-  const verbatim: [number, number][] = [];
-  let runStart = -1;
-  for (let i = 0; i <= value.length; i++) {
-    const ok =
-      i < value.length &&
-      ends[i] - starts[i] === 1 &&
-      source[starts[i]] === value[i] &&
-      value[i] !== "\n" &&
-      value[i] !== "\r";
-    if (ok && runStart < 0) {
-      runStart = i;
-    } else if (!ok && runStart >= 0) {
-      verbatim.push([starts[runStart], ends[i - 1]]);
-      runStart = -1;
-    }
-  }
-  const map = (d: number): number => (d < value.length ? starts[d] : innerEnd);
-  const mapEnd = (d: number): number => (d > 0 ? ends[Math.min(d, value.length) - 1] : map(0));
-  const gapValue = (s: number, e: number): string => {
-    // starts は単調非減少なので、s 以上になる最初の添字から、e に収まる間だけ切り出す。
-    let lo = 0;
-    let hi = value.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (starts[mid] < s) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-    let end = lo;
-    while (end < value.length && ends[end] <= e) {
-      end++;
-    }
-    return value.slice(lo, end);
-  };
-  return { text: value, map, mapEnd, verbatim, gapValue, inner: [innerStart, innerEnd] };
-};
+): MarkdownSource => ({
+  text: segments.map((s) => s.value).join(""),
+  map: (d) => innerStart + d,
+  mapEnd: (d) => innerStart + d,
+  verbatim: segments.filter((s) => s.verbatim).map((s): [number, number] => [s.start, s.end]),
+  gapValue: (s, e) =>
+    segments
+      .filter((seg) => seg.start >= s && seg.end <= e)
+      .map((seg) => seg.value)
+      .join(""),
+  inner: [innerStart, innerEnd],
+});
 
-// 型が quoted で、range の両端が引用符であれば解いて、自前のデコード結果が yaml の値と
-// 一致するときだけ Str 群と対応表にする。一致しない・Str が 0 個になるものは抽出しない。
-// markdown 有効時の対応は未実装なので、恒等でない値 (エスケープ・'') は抽出しない。
+// 型が quoted で、range の両端が引用符であれば、次の 2 つだけを Str 群と対応表にする。
+// - 内側が値と一致する 1 行の値 (一重・二重引用符とも)
+// - 二重引用符で、JSON のエスケープだけを含む 1 行の値 (markdown 無効時のみ)
+// デコード結果が yaml の値と一致しない・Str が 0 個になるものは抽出しない。
 const collectQuoted = (
   valueNode: { type?: string; value: string; range: readonly number[] },
   ctx: WalkContext,
@@ -551,14 +461,19 @@ const collectQuoted = (
   ) {
     return undefined;
   }
-  const dec = decodeQuoted(valueNode.type, source, start, end);
-  if (!dec || dec.value !== valueNode.value) {
+  const inner = source.slice(start, end);
+  let segments: QuotedSegment[] | undefined;
+  // 二重引用符でバックスラッシュが値に残るのは不正なエスケープだけなので、これも除く。
+  const unsafe = quote === '"' ? /[\r\n\\]/ : /[\r\n]/;
+  if (inner === valueNode.value && !unsafe.test(inner)) {
+    segments = [{ start, end, value: inner, verbatim: true }];
+  } else if (quote === '"' && !ctx.markdown) {
+    segments = decodeQuoted(inner, start);
+  }
+  if (!segments || segments.map((s) => s.value).join("") !== valueNode.value) {
     return undefined;
   }
-  if (ctx.markdown && source.slice(start, end) !== dec.value) {
-    return undefined;
-  }
-  const md = createQuotedMarkdownSource(dec, source, start, end);
+  const md = createQuotedMarkdownSource(segments, start, end);
   const strs = md.verbatim!.map(([s, e]) => createStr(s, e, lineCounter, source));
   if (strs.length === 0) {
     return undefined;
@@ -586,7 +501,7 @@ const collectScalar = (valueNode: Node | null, ctx: WalkContext): void => {
   //   持つため value/range から除外し、fix の対象外にする。
   // - quoted scalar: range が引用符を含むため value と一致しない。quoted オプションが
   //   有効なときに限り、引用符の内側を解いて (decodeQuoted)、値の文字が源文にそのまま
-  //   現れる区間だけを Str にする。エスケープや '' は (先頭・末尾も) Break になる。fix は postProcess で外す。
+  //   現れる区間だけを Str にする。JSON のエスケープは (先頭・末尾も) Break になる。fix は postProcess で外す。
   // - その他の不一致ケース: 除外。
   let strs: CollectedStr[] = [];
   let md: MarkdownSource | null = null;

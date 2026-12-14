@@ -305,6 +305,20 @@ for (const [name, text] of [
   ["エスケープだけの値", 'description: "\\n\\t"\n'],
   ["不正なエスケープ", 'description: "a\\qb"\n'],
   ["不正な \\u", 'description: "a\\u12b"\n'],
+  ["\\x", 'description: "a\\x41b"\n'],
+  ["\\U", 'description: "a\\U0001F600b"\n'],
+  ["\\0", 'description: "a\\0b"\n'],
+  ["\\a", 'description: "a\\ab"\n'],
+  ["\\e", 'description: "a\\eb"\n'],
+  ["\\v", 'description: "a\\vb"\n'],
+  ["\\N", 'description: "a\\Nb"\n'],
+  ["\\_", 'description: "a\\_b"\n'],
+  ["\\L", 'description: "a\\Lb"\n'],
+  ["\\P", 'description: "a\\Pb"\n'],
+  ["\\ (空白)", 'description: "a\\ b"\n'],
+  ["\\ (タブ)", 'description: "a\\\tb"\n'],
+  ["一重引用符の ''", "description: 'it''s ok'\n"],
+  ["一重引用符の先頭と末尾の ''", "description: '''a'''\n"],
   ["閉じ引用符の欠け", 'description: "abc\n'],
 ] as const) {
   test(`quoted: true でも対応を作れない quoted scalar は例外を出さず除外する: ${name}`, () => {
@@ -318,9 +332,10 @@ test("quoted: false (既定) ではエスケープ付きの quoted scalar も抽
   assert.deepEqual(ast.children, []);
 });
 
-test("quoted: true と markdown: true では、恒等でない quoted scalar を抽出しない", () => {
-  const text = 'description: "a\\"b"\n';
-  assert.deepEqual(quotedPreProcess(text, ["description"], true).children, []);
+test("quoted: true と markdown: true では、源文と値が一致しない quoted scalar を抽出しない", () => {
+  for (const text of ['description: "a\\"b"\n', "description: 'it''s'\n"]) {
+    assert.deepEqual(quotedPreProcess(text, ["description"], true).children, []);
+  }
 });
 
 interface Child {
@@ -353,27 +368,15 @@ function assertQuotedInvariants(text: string): Child[] {
 }
 
 const escapes: [string, string][] = [
-  ["0", "\0"],
-  ["a", "\x07"],
   ["b", "\b"],
   ["t", "\t"],
-  ["\t", "\t"],
   ["n", "\n"],
-  ["v", "\v"],
   ["f", "\f"],
   ["r", "\r"],
-  ["e", "\x1b"],
-  [" ", " "],
   ['"', '"'],
   ["/", "/"],
   ["\\", "\\"],
-  ["N", "\u0085"],
-  ["_", "\u00a0"],
-  ["L", "\u2028"],
-  ["P", "\u2029"],
-  ["x41", "A"],
   ["u3042", "あ"],
-  ["U0001F600", "\u{1F600}"],
 ];
 
 for (const [esc, ch] of escapes) {
@@ -406,16 +409,12 @@ test("一重引用符の中のバックスラッシュはエスケープでは�
   );
 });
 
-test("一重引用符の '' は源文の 2 文字を担う Break (value は ') になる", () => {
-  const text = "description: 'it''s ok'\n";
+test("一重引用符で '' を含まない値は Str 1 つで、内側全体を range に持つ", () => {
+  const text = "description: 'a \"b\" c'\n";
   const kids = assertQuotedInvariants(text);
   assert.deepEqual(
-    kids.map((k) => [k.type, k.value, k.raw]),
-    [
-      ["Str", "it", "it"],
-      ["Break", "'", "''"],
-      ["Str", "s ok", "s ok"],
-    ],
+    kids.map((k) => [k.type, k.value, k.range]),
+    [["Str", 'a "b" c', [14, 21]]],
   );
 });
 
@@ -481,21 +480,6 @@ test("両端がエスケープの値は両端が Break になる", () => {
   assert.deepEqual(ast.children[0].range, [14, text.lastIndexOf('"')]);
 });
 
-test("一重引用符の値の先頭と末尾の '' も Break になり、Paragraph は引用符の内側全体を覆う", () => {
-  const text = "description: '''a'''\n";
-  const ast = quotedPreProcess(text, ["description"]);
-  const kids = assertQuotedInvariants(text);
-  assert.deepEqual(
-    kids.map((k) => [k.type, k.value, k.raw]),
-    [
-      ["Break", "'", "''"],
-      ["Str", "a", "a"],
-      ["Break", "'", "''"],
-    ],
-  );
-  assert.deepEqual(ast.children[0].range, [14, text.lastIndexOf("'")]);
-});
-
 for (const [esc, ch] of escapes) {
   test(`端にある二重引用符のエスケープ \\${esc} も Break になり、子の value の連結が値に等しい`, () => {
     const text = `description: "\\${esc}あ\\${esc}"\n`;
@@ -524,24 +508,53 @@ test("連続するエスケープは 1 つの Break にまとまり、value は�
   );
 });
 
-test("サロゲート対の絵文字は 1 つの Str に残り、\\U0001F600 は 1 つの Break になる", () => {
+test("サロゲート対の絵文字は 1 つの Str に残り、\\ud83d\\ude00 は 1 つの Break になる", () => {
   const direct = 'description: "a😀b"\n';
   const k1 = assertQuotedInvariants(direct);
   assert.deepEqual(
     k1.map((k) => [k.type, k.value]),
     [["Str", "a😀b"]],
   );
-  const escaped = 'description: "a\\U0001F600b"\n';
+  const escaped = 'description: "a\\ud83d\\ude00b"\n';
   const k2 = assertQuotedInvariants(escaped);
   assert.deepEqual(
     k2.map((k) => [k.type, k.value, k.raw]),
     [
       ["Str", "a", "a"],
-      ["Break", "😀", "\\U0001F600"],
+      ["Break", "😀", "\\ud83d\\ude00"],
       ["Str", "b", "b"],
     ],
   );
-  assert.deepEqual(k2[2].loc.start, { line: 1, column: 14 + 1 + 10 });
+  assert.deepEqual(k2[2].loc.start, { line: 1, column: 14 + 1 + 12 });
+});
+
+test("JSON.stringify が出すエスケープは、制御文字・U+2028 を含めても抽出できて値が一致する", () => {
+  const text = `description: ${JSON.stringify("a\u0001b\u007fc\u2028d")}\n`;
+  const kids = assertQuotedInvariants(text);
+  assert.deepEqual(
+    kids.map((k) => [k.type, k.value]),
+    [
+      ["Str", "a"],
+      ["Break", "\u0001"],
+      ["Str", "b\u007fc\u2028d"],
+    ],
+  );
+});
+
+test("JSON.stringify で作った文書を markdown: false で読むと、子の value の連結が元の文字列に等しい", () => {
+  const description = '段落1。\n\n「引用」と "quote" と \\ と\tタブ';
+  const text = JSON.stringify({ description }, null, 2);
+  const p = new Processor({
+    extensions: [".json"],
+    files: [{ keys: ["description"], markdown: false, quoted: true }],
+  });
+  const ast = p.processor(".json").preProcess(text) as unknown as Ast;
+  assert.equal(ast.children.length, 1);
+  const kids = ast.children[0].children as unknown as Child[];
+  assert.equal(kids.map((k) => k.value).join(""), description);
+  for (const k of kids) {
+    assert.equal(text.slice(k.range[0], k.range[1]), k.raw);
+  }
 });
 
 test("エスケープ後の Str の loc は後続の行でも正しい列を指す", () => {
