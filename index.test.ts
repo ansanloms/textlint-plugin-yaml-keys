@@ -332,10 +332,13 @@ test("quoted: false (既定) ではエスケープ付きの quoted scalar も抽
   assert.deepEqual(ast.children, []);
 });
 
-test("quoted: true と markdown: true では、源文と値が一致しない quoted scalar を抽出しない", () => {
-  for (const text of ['description: "a\\"b"\n', "description: 'it''s'\n"]) {
-    assert.deepEqual(quotedPreProcess(text, ["description"], true).children, []);
-  }
+test("quoted: true と markdown: true でも、エスケープを含む quoted scalar を抽出する", () => {
+  const ast = quotedPreProcess('description: "a\\"b"\n', ["description"], true);
+  assert.equal(ast.children.length, 1);
+});
+
+test("quoted: true と markdown: true では、一重引用符の '' を含む値を抽出しない", () => {
+  assert.deepEqual(quotedPreProcess("description: 'it''s'\n", ["description"], true).children, []);
 });
 
 interface Child {
@@ -1041,6 +1044,293 @@ test("contents が null のドキュメントを含む入力は例外を投げ�
 
 test("空ドキュメントの後のドキュメントからも抽出する", () => {
   assert.deepEqual(values("---\n---\ndescription: a\n", ["description"]), ["a"]);
+});
+
+// ---- quoted: true と markdown: true ----
+
+// quoted の値の Str は、値の文字が源文にそのまま現れる区間なので、行頭の ">" や空白も値の内容として含む。
+// Str 以外の node は raw が源文の切り出しで、子は親の range の内側に順に並ぶ。
+function assertQuotedMdInvariants(text: string, node: MdNode): void {
+  assert.equal(node.raw, text.slice(node.range[0], node.range[1]));
+  if (node.type === "Break") {
+    // エスケープと、改行の直後の行頭の空白・">" 以外 (markdown の記号) を巻き込まない。
+    assert.match(node.raw, /^(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|[ \t>])+$/);
+  }
+  if (node.type === "Str") {
+    const value = node.value ?? "";
+    assert.ok(value.length > 0);
+    for (let i = 0; i < value.length; i++) {
+      assert.equal(text[node.range[0] + i], value[i]);
+    }
+  }
+  let pos = node.range[0];
+  for (const c of node.children ?? []) {
+    assert.ok(pos <= c.range[0] && c.range[0] <= c.range[1] && c.range[1] <= node.range[1]);
+    pos = c.range[1];
+    assertQuotedMdInvariants(text, c);
+  }
+}
+
+function quotedMd(text: string, keys: string[] = ["description"]): MdNode {
+  const p = new Processor({ files: [{ keys, quoted: true }] });
+  const ast = p.processor(".yaml").preProcess(text) as unknown as MdNode;
+  assertQuotedMdInvariants(text, ast);
+  return ast;
+}
+
+const strValuesOf = (ast: MdNode): string[] => collectNodes(ast, "Str").map((s) => s.value ?? "");
+
+test("quoted markdown: \\n\\n は段落の区切りになり、2 つ目の段落の位置が源文を指す", () => {
+  const text = 'description: "段落1。\\n\\n段落2。"\n';
+  const ast = quotedMd(text);
+  const paras = collectNodes(ast, "Paragraph");
+  assert.deepEqual(
+    paras.map((p) => slice(text, p)),
+    ["段落1。", "段落2。"],
+  );
+  const second = paras[1] as MdNode & { loc: Str["loc"] };
+  const col = text.indexOf("段落2");
+  assert.deepEqual(second.loc.start, { line: 1, column: col });
+  assert.deepEqual(second.loc.end, { line: 1, column: col + 4 });
+  const str = collectNodes(paras[1], "Str")[0] as MdNode & { loc: Str["loc"] };
+  assert.deepEqual(str.loc.start, { line: 1, column: text.indexOf("段落2") });
+});
+
+test("quoted markdown: 箇条書きは List と ListItem になる", () => {
+  const text = 'description: "説明:\\n\\n- 項目1\\n- 項目2"\n';
+  const ast = quotedMd(text);
+  assert.equal(collectNodes(ast, "List").length, 1);
+  assert.equal(collectNodes(ast, "ListItem").length, 2);
+  assert.deepEqual(strValuesOf(ast), ["説明:", "項目1", "項目2"]);
+});
+
+test("quoted markdown: inline code は源文のまま raw に持ち、value は解いた値", () => {
+  const text = 'description: "`a\\"b` を使う"\n';
+  const ast = quotedMd(text);
+  const code = collectNodes(ast, "Code")[0];
+  assert.equal(code.raw, '`a\\"b`');
+  assert.equal(code.value, 'a"b');
+  assert.deepEqual(strValuesOf(ast), [" を使う"]);
+});
+
+test("quoted markdown: 段落内の改行は Str / Break / Str になる", () => {
+  const text = 'description: "a\\nb"\n';
+  const ast = quotedMd(text);
+  const para = collectNodes(ast, "Paragraph")[0];
+  assert.deepEqual(
+    para.children!.map((c) => [c.type, c.value, c.raw]),
+    [
+      ["Str", "a", "a"],
+      ["Break", "\n", "\\n"],
+      ["Str", "b", "b"],
+    ],
+  );
+});
+
+test("quoted markdown: fenced code block は CodeBlock になり Str を持たない", () => {
+  const text = 'description: "```\\ncode\\n```"\n';
+  const ast = quotedMd(text);
+  const block = collectNodes(ast, "CodeBlock");
+  assert.equal(block.length, 1);
+  assert.equal(block[0].value, "code");
+  assert.deepEqual(strValuesOf(ast), []);
+});
+
+for (const [name, text, decoded] of [
+  ["段落の先頭がエスケープ", 'description: "\\"引用\\" です"\n', '"引用" です'],
+  ["段落の末尾がエスケープ", 'description: "です。\\""\n', 'です。"'],
+  ["段落全体がエスケープで挟まれる", 'description: "\\"a\\"\\n\\n\\"b\\""\n', '"a"\n\n"b"'],
+] as const) {
+  test(`quoted markdown: ${name}でも、段落の子の value の連結が解いた値に等しい`, () => {
+    const ast = quotedMd(text);
+    const paras = collectNodes(ast, "Paragraph");
+    const joined = paras.map((p) => p.children!.map((c) => c.value).join("")).join("\n\n");
+    assert.equal(joined, decoded);
+    assert.equal(decoded, (parseYaml(text) as { description: string }).description);
+  });
+}
+
+test("quoted markdown: エスケープの無い値の '>' は markdown の解釈どおり引用になる", () => {
+  const text = 'description: "> 引用"\n';
+  const ast = quotedMd(text);
+  assert.equal(collectNodes(ast, "BlockQuote").length, 1);
+  assert.deepEqual(strValuesOf(ast), ["引用"]);
+});
+
+test("quoted markdown: 改行の直後の '>' も markdown の解釈どおり", () => {
+  const text = 'description: "a\\n> b"\n';
+  const ast = quotedMd(text);
+  assert.equal(collectNodes(ast, "BlockQuote").length, 1);
+  assert.deepEqual(strValuesOf(ast), ["a", "b"]);
+});
+
+const childrenOf = (node: MdNode): Array<[string, string | undefined, string]> =>
+  node.children!.map((c) => [c.type, c.value, c.raw]);
+
+for (const [name, text, expected] of [
+  ["引用の継続行の '>'", 'description: "> a\\n> b"\n', ["a", "b"]],
+  ["リストの継続行の字下げ", 'description: "- a\\n  b"\n', ["a", "b"]],
+  ["段落内の改行", 'description: "a\\nb"\n', ["a", "b"]],
+  ["改行の直後の引用", 'description: "a\\n> b"\n', ["a", "b"]],
+  ["\\r の直後の字下げ", 'description: "- a\\r  b"\n', ["a", "b"]],
+  ["改行と本文の間に挟まる \\t の後ろの空白", 'description: "a\\n\\t b"\n', ["a", "b"]],
+  ["リストの継続行で挟まる \\t の後ろの字下げ", 'description: "- a\\n\\t  b"\n', ["a", "b"]],
+  ["改行の後ろが空白でないエスケープなら、その後ろ", 'description: "a\\n\\"b"\n', ["a", "b"]],
+  [
+    "改行の後ろが空白でないエスケープなら、その後ろの空白",
+    'description: "a\\n\\" b"\n',
+    ["a", " b"],
+  ],
+] as const) {
+  test(`quoted markdown: ${name}は Str に入らない`, () => {
+    assert.deepEqual(strValuesOf(quotedMd(text)), expected);
+  });
+}
+
+test("quoted markdown: 継続行の '>' は改行のエスケープと 1 つの Break になる", () => {
+  const text = 'description: "> a\\n> b"\n';
+  const para = collectNodes(quotedMd(text), "Paragraph")[0];
+  assert.deepEqual(childrenOf(para), [
+    ["Str", "a", "a"],
+    ["Break", "\n", "\\n> "],
+    ["Str", "b", "b"],
+  ]);
+});
+
+test("quoted markdown: 改行と本文の間のエスケープと除いた行頭は、子の間の 1 つの Break に入る", () => {
+  const text = 'description: "a\\n\\t b"\n';
+  const para = collectNodes(quotedMd(text), "Paragraph")[0];
+  assert.deepEqual(childrenOf(para), [
+    ["Str", "a", "a"],
+    ["Break", "\n\t", "\\n\\t "],
+    ["Str", "b", "b"],
+  ]);
+});
+
+test("quoted markdown: リンクの宛先・タイトルの中のエスケープは Link の子に入らない", () => {
+  const text = 'description: "see [a](http://x \\"title\\") ok"\n';
+  const ast = quotedMd(text);
+  const link = collectNodes(ast, "Link")[0];
+  assert.deepEqual(childrenOf(link), [["Str", "a", "a"]]);
+  const para = collectNodes(ast, "Paragraph")[0];
+  assert.deepEqual(
+    para.children!.map((c) => c.type),
+    ["Str", "Link", "Str"],
+  );
+  // 隣り合う子の間に穴が無い。
+  para.children!.forEach((c, i) => {
+    if (i > 0) {
+      assert.equal(para.children![i - 1].range[1], c.range[0]);
+    }
+  });
+});
+
+test("quoted markdown: 本文が全部エスケープのリンクは Break を子に持ち、宛先・タイトルは覆わない", () => {
+  const link = collectNodes(quotedMd('description: "[\\"](http://x \\"t\\")"\n'), "Link")[0];
+  assert.deepEqual(childrenOf(link), [["Break", '"', '\\"']]);
+  const empty = collectNodes(quotedMd('description: "x [](http://x \\"t\\")"\n'), "Link")[0];
+  assert.deepEqual(empty.children ?? [], []);
+});
+
+test("quoted markdown: Image の宛先・タイトルのエスケープは子を作らない", () => {
+  const ast = quotedMd('description: "![\\"a\\"](http://x \\"t\\")"\n');
+  const image = collectNodes(ast, "Image")[0];
+  assert.deepEqual(image.children ?? [], []);
+});
+
+test("quoted markdown: 中身が全部エスケープの node も Break を子に持つ", () => {
+  const emphasis = collectNodes(quotedMd('description: "x *\\"* y"\n'), "Emphasis")[0];
+  assert.deepEqual(childrenOf(emphasis), [["Break", '"', '\\"']]);
+  const text = 'description: "a\\n\\n\\"\\""\n';
+  const paras = collectNodes(quotedMd(text), "Paragraph");
+  assert.deepEqual(childrenOf(paras[1]), [["Break", '""', '\\"\\"']]);
+  assert.equal(paras[1].children!.map((c) => c.value).join(""), '""');
+});
+
+test("quoted markdown: node の端の Break はエスケープだけを覆い、markdown の記号を巻き込まない", () => {
+  const link = collectNodes(quotedMd('description: "[\\"a\\"](http://x)"\n'), "Link")[0];
+  assert.deepEqual(childrenOf(link), [
+    ["Break", '"', '\\"'],
+    ["Str", "a", "a"],
+    ["Break", '"', '\\"'],
+  ]);
+  const strong = collectNodes(quotedMd('description: "**\\"a\\"**"\n'), "Strong")[0];
+  assert.deepEqual(childrenOf(strong), [
+    ["Break", '"', '\\"'],
+    ["Str", "a", "a"],
+    ["Break", '"', '\\"'],
+  ]);
+  const text = 'description: "#\\tTitle"\n';
+  const header = collectNodes(quotedMd(text), "Header")[0];
+  assert.deepEqual(childrenOf(header), [
+    ["Break", "\t", "\\t"],
+    ["Str", "Title", "Title"],
+  ]);
+  const br = header.children![0];
+  assert.deepEqual(br.range, [text.indexOf("\\t"), text.indexOf("\\t") + 2]);
+});
+
+test("quoted markdown: JSON.stringify した OpenAPI の description と summary で源文との対応が保たれる", () => {
+  const text = JSON.stringify(
+    {
+      paths: {
+        "/a": {
+          get: {
+            summary: "取得する",
+            description: '段落1。\n\n- 項目 `x`\n- "引用"\n\n段落2。',
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const ast = quotedMd(text, ["summary", "description"]);
+  assert.deepEqual(strValuesOf(ast), ["取得する", "段落1。", "項目 ", "引用", "段落2。"]);
+});
+
+test("quoted markdown: markdown の '\\\\' とエスケープが重なっても対応が保たれる", () => {
+  for (const text of [
+    'description: "\\\\*a\\\\*"\n',
+    'description: "*a\\"*"\n',
+    'description: "[a\\"](b)"\n',
+    'description: "\\"*a*\\""\n',
+    'description: "# \\"a\\""\n',
+    'description: "a\\\\\\nb"\n',
+  ]) {
+    const ast = quotedMd(text);
+    assert.ok(ast.children!.length > 0, text);
+  }
+});
+
+test("quoted markdown: markdown: false は段落を割らない", () => {
+  const text = 'description: "段落1。\\n\\n段落2。"\n';
+  const p = new Processor({ files: [{ keys: ["description"], markdown: false, quoted: true }] });
+  const ast = p.processor(".yaml").preProcess(text) as unknown as MdNode;
+  assert.equal(collectNodes(ast, "Paragraph").length, 1);
+});
+
+test("quoted markdown: postProcess は quoted の値への fix を外し、plain の値への fix は残す", () => {
+  const text = 'a: plain\ndescription: "段落1。\\n\\n段落2。"\n';
+  const p = new Processor({ files: [{ keys: ["a", "description"], quoted: true }] });
+  const { preProcess, postProcess } = p.processor(".yaml");
+  preProcess(text, "a.yaml");
+  const second = text.indexOf("段落2");
+  const esc = text.indexOf("\\n");
+  const messages = [
+    { message: "plain", fix: { range: [3, 8], text: "x" } },
+    { message: "second paragraph", fix: { range: [second, second + 2], text: "x" } },
+    { message: "escape", fix: { range: [esc, esc + 2], text: "x" } },
+  ];
+  const result = postProcess(messages, "a.yaml") as { messages: Array<Record<string, unknown>> };
+  assert.deepEqual(
+    result.messages.map((m) => [m.message, "fix" in m]),
+    [
+      ["plain", true],
+      ["second paragraph", false],
+      ["escape", false],
+    ],
+  );
 });
 
 // files オプション
