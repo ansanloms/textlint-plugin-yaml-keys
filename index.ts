@@ -63,11 +63,22 @@ interface MarkdownSource {
   map: (d: number) => number;
   mapEnd: (d: number) => number;
   // quoted のときだけ持つ。値の文字が源文にそのまま現れる区間の列。Str はこの区間からだけ作る。
-  verbatim?: [number, number][];
+  verbatim?: VerbatimRange[];
   // quoted のときだけ持つ。源文の [s, e) が担う値の部分文字列。Break の value に使う。
   gapValue?: (s: number, e: number) => string;
+  // quoted のときだけ持つ。源文の [s, e) の中のエスケープの連続 (連続ごとに 1 区間)。node の端の Break に使う。
+  escapes?: (s: number, e: number) => [number, number][];
   // quoted のときだけ持つ。引用符の内側の [start, end)。Paragraph はこの全体を覆う。
   inner?: [number, number];
+}
+
+// quoted の、値の文字が源文にそのまま現れる区間。
+// atLineHead は、直前の改行 (`\n`・`\r` のエスケープ) からこの区間の手前までに、
+// デコード後の空白・タブ・">" だけが現れていること (継続行の行頭であること)。
+interface VerbatimRange {
+  start: number;
+  end: number;
+  atLineHead: boolean;
 }
 
 // 1 つの scalar から得た Str 群 (block scalar は行ごとに複数になる) と、
@@ -102,6 +113,9 @@ const createStr = (
     loc: createLoc(lineCounter, start, end),
   };
 };
+
+// 行頭の空白・タブと引用の ">"。markdown では継続行のこれを Str に含めない。
+const lineHead = /^(?:[ \t]*>)*[ \t]*/;
 
 // offset が行頭 (その行の先頭から offset までが空白・タブ・">" だけ) かどうか。
 const atLineStart = (source: string, offset: number): boolean => {
@@ -144,7 +158,7 @@ const createLineStrs = (
         lead++;
       }
     } else if (!first || atLineStart(source, start)) {
-      lead = /^(?:[ \t]*>)*[ \t]*/.exec(line.slice(0, lineEnd))![0].length;
+      lead = lineHead.exec(line.slice(0, lineEnd))![0].length;
     }
     first = false;
     if (lead < lineEnd) {
@@ -159,14 +173,15 @@ const createLineStrs = (
 // sentence-splitter は Paragraph.raw を Paragraph.range[0] から走査し、
 // いずれの子の range にも覆われない offset で走査を打ち切る。
 // そのため行間 (改行 + インデント) を Break で覆い、後続の行が検査から落ちないようにする。
-// gapValue があれば、Break の value は隙間が担う値の部分文字列にする (quoted のエスケープ用)。
-// inner があれば、その両端と子の間の隙間も Break で埋める。
+// md.gapValue があれば、Break の value は隙間が担う値の部分文字列にする (quoted のエスケープ用)。
+// quoted では range (node の始まりと本文の終わり) の両端と、子が無い node の中身も、エスケープの連続だけを Break にする。
+// markdown の記号 (`*` 等) は覆わない。
 const fillGaps = (
   children: TxtNode[],
   lineCounter: LineCounter,
   source: string,
-  gapValue?: (s: number, e: number) => string,
-  inner?: [number, number],
+  md: MarkdownSource,
+  range?: [number, number],
 ): TxtNode[] => {
   const out: TxtNode[] = [];
   const pushBreak = (s: number, e: number): void => {
@@ -177,25 +192,28 @@ const fillGaps = (
       // インデント等を含めると sentence-length 等が文字数に数えてしまう。
       // 位置計算に使われる raw / range は源文のまま保つ。
       // gapValue がある (quoted) ときは、隙間が値の一部 (デコード後の文字) を担うのでそれを使う。
-      value: gapValue ? gapValue(s, e) : raw.replace(/[^\n]/g, ""),
+      value: md.gapValue ? md.gapValue(s, e) : raw.replace(/[^\n]/g, ""),
       raw,
       range: [s, e],
       loc: createLoc(lineCounter, s, e),
     });
   };
-  if (inner && children.length > 0 && inner[0] < children[0].range[0]) {
-    pushBreak(inner[0], children[0].range[0]);
-  }
-  for (const child of children) {
-    const prev = out[out.length - 1];
-    if (prev && prev.range[1] < child.range[0]) {
-      pushBreak(prev.range[1], child.range[0]);
+  const pushEscapes = (s: number, e: number): void => {
+    for (const [from, to] of md.escapes?.(s, e) ?? []) {
+      pushBreak(from, to);
+    }
+  };
+  // range は quoted のときだけ渡る。escapes の無い非 quoted では使われない。
+  const [first, last] = range ?? [0, 0];
+  pushEscapes(first, children.length > 0 ? children[0].range[0] : last);
+  children.forEach((child, i) => {
+    if (i > 0 && children[i - 1].range[1] < child.range[0]) {
+      pushBreak(children[i - 1].range[1], child.range[0]);
     }
     out.push(child);
-  }
-  const last = children[children.length - 1];
-  if (inner && last && last.range[1] < inner[1]) {
-    pushBreak(last.range[1], inner[1]);
+  });
+  if (children.length > 0) {
+    pushEscapes(children[children.length - 1].range[1], last);
   }
   return out;
 };
@@ -325,8 +343,30 @@ const createBlockMarkdownSource = (
   return { text: out.join("\n"), map, mapEnd };
 };
 
+// 源文の [start, end) と verbatim の各区間の共通部分を Str にする。
+// 値の文字が源文にそのまま現れる区間なので、行頭の ">" や空白も値の内容として Str に含める。
+// ただし、デコード後の改行の直後で始まる区間は、block scalar の継続行と同じく
+// 行頭の空白と引用の ">" を除く。残さないと、fix がそれらを巻き込んで引用や字下げを壊す。
+const createVerbatimStrs = (
+  start: number,
+  end: number,
+  verbatim: VerbatimRange[],
+  lineCounter: LineCounter,
+  source: string,
+): CollectedStr[] =>
+  verbatim.flatMap((v) => {
+    const from = Math.max(v.start, start);
+    const to = Math.min(v.end, end);
+    const lead =
+      v.atLineHead && from === v.start ? lineHead.exec(source.slice(from, to))![0].length : 0;
+    return from + lead < to ? [createStr(from + lead, to, lineCounter, source)] : [];
+  });
+
+// 本文の後ろに宛先・タイトルを持つ node。
+const hasTarget = new Set(["Link", "LinkReference", "Image", "ImageReference"]);
+
 // markdown-to-ast の node を、源文上の range / loc を持つ node へ変換する。
-// Str は PR 共通の規則 (行ごと・先頭空白と行末 \r を除く) で分割する。
+// Str は、block scalar では行ごと (先頭空白と行末 \r を除く) に、quoted では verbatim の区間ごとに分割する。
 const convertMarkdownNode = (
   node: MarkdownNode,
   md: MarkdownSource,
@@ -336,7 +376,9 @@ const convertMarkdownNode = (
   const start = md.map(node.range[0]);
   const end = md.mapEnd(node.range[1]);
   if (node.type === "Str") {
-    return createLineStrs(start, end, lineCounter, source, true);
+    return md.verbatim
+      ? createVerbatimStrs(start, end, md.verbatim, lineCounter, source)
+      : createLineStrs(start, end, lineCounter, source, true);
   }
   const converted: TxtNode & Record<string, unknown> = {
     type: node.type,
@@ -346,7 +388,11 @@ const convertMarkdownNode = (
   };
   if (node.children) {
     const kids = node.children.flatMap((c) => convertMarkdownNode(c, md, lineCounter, source));
-    converted.children = fillGaps(kids, lineCounter, source);
+    // リンクは本文の後ろに宛先・タイトルが続くので、末端の Break は本文 (最後の子の終わりまで) に限る。
+    // 宛先・タイトルの中のエスケープは、リンクの文字ではない。
+    const last = node.children[node.children.length - 1];
+    const bodyEnd = hasTarget.has(node.type) ? (last ? md.mapEnd(last.range[1]) : start) : end;
+    converted.children = fillGaps(kids, lineCounter, source, md, [start, bodyEnd]);
   }
   // Str 以外は markdown-to-ast の属性 (depth / url / alt / lang 等) をそのまま引き継ぐ。
   // 位置系 (range / loc / raw / position) は源文基準で作り直すので除く。
@@ -376,8 +422,6 @@ interface WalkContext {
   source: string;
   // quoted scalar も抽出するか。
   quoted: boolean;
-  // markdown オプションが有効か。quoted の抽出範囲を決めるのに使う。
-  markdown: boolean;
   collected: CollectedItem[];
   // 抽出した quoted scalar の、引用符の内側の区間。postProcess で fix を外すのに使う。
   quotedRanges: [number, number][];
@@ -423,28 +467,76 @@ const decodeQuoted = (inner: string, offset: number): QuotedSegment[] | undefine
 };
 
 // 区間の列から、markdown オプション用の対応表と、Str にする区間 (verbatim) を作る。
-// map / mapEnd は恒等 (inner の offset に d を足すだけ)。markdown 有効時は値が源文と
-// 一致するものしか抽出しないので、エスケープのある値では呼ばれない。
+// map / mapEnd は、デコード後の位置を含む区間を引いて源文の位置へ写す。
+// エスケープの途中の位置は返さない (map は区間の始点、mapEnd は終点)。
 const createQuotedMarkdownSource = (
   segments: QuotedSegment[],
   innerStart: number,
   innerEnd: number,
-): MarkdownSource => ({
-  text: segments.map((s) => s.value).join(""),
-  map: (d) => innerStart + d,
-  mapEnd: (d) => innerStart + d,
-  verbatim: segments.filter((s) => s.verbatim).map((s): [number, number] => [s.start, s.end]),
-  gapValue: (s, e) =>
-    segments
-      .filter((seg) => seg.start >= s && seg.end <= e)
-      .map((seg) => seg.value)
-      .join(""),
-  inner: [innerStart, innerEnd],
-});
+): MarkdownSource => {
+  const text = segments.map((s) => s.value).join("");
+  // 各区間のデコード後の開始位置。
+  let decoded = 0;
+  const decodedStarts = segments.map((s) => {
+    const at = decoded;
+    decoded += s.value.length;
+    return at;
+  });
+  // 直前の改行から、ここまでが空白・タブ・">" だけか。
+  let atLineHead = false;
+  const indexAt = (d: number): number => decodedStarts.findLastIndex((s) => s <= d);
+  const map = (d: number): number => {
+    if (d >= text.length) {
+      return innerEnd;
+    }
+    const i = indexAt(d);
+    return segments[i].verbatim ? segments[i].start + d - decodedStarts[i] : segments[i].start;
+  };
+  const mapEnd = (d: number): number => {
+    if (d === 0) {
+      return map(0);
+    }
+    const i = indexAt(d - 1);
+    return segments[i].verbatim ? segments[i].start + d - decodedStarts[i] : segments[i].end;
+  };
+  // 源文の [s, e) に収まるエスケープの区間。
+  const inRange = (s: number, e: number): QuotedSegment[] =>
+    segments.filter((seg) => !seg.verbatim && seg.start >= s && seg.end <= e);
+  return {
+    text,
+    map,
+    mapEnd,
+    verbatim: segments.flatMap((seg) => {
+      const range = { start: seg.start, end: seg.end, atLineHead };
+      if (/^[\n\r]$/.test(seg.value)) {
+        atLineHead = true;
+      } else {
+        atLineHead &&= /^[ \t>]*$/.test(seg.value);
+      }
+      return seg.verbatim ? [range] : [];
+    }),
+    // markdown の記号 (verbatim) だけの隙間は、block scalar と同じく value を空にする。
+    gapValue: (s, e) =>
+      inRange(s, e)
+        .map((seg) => seg.value)
+        .join(""),
+    escapes: (s, e) =>
+      inRange(s, e).reduce<[number, number][]>((runs, seg) => {
+        const last = runs[runs.length - 1];
+        if (last && last[1] === seg.start) {
+          last[1] = seg.end;
+        } else {
+          runs.push([seg.start, seg.end]);
+        }
+        return runs;
+      }, []),
+    inner: [innerStart, innerEnd],
+  };
+};
 
 // 型が quoted で、range の両端が引用符であれば、次の 2 つだけを Str 群と対応表にする。
 // - 内側が値と一致する 1 行の値 (一重・二重引用符とも)
-// - 二重引用符で、JSON のエスケープだけを含む 1 行の値 (markdown 無効時のみ)
+// - 二重引用符で、JSON のエスケープだけを含む 1 行の値
 // デコード結果が yaml の値と一致しない・Str が 0 個になるものは抽出しない。
 const collectQuoted = (
   valueNode: { type?: string; value: string; range: readonly number[] },
@@ -467,14 +559,14 @@ const collectQuoted = (
   const unsafe = quote === '"' ? /[\r\n\\]/ : /[\r\n]/;
   if (inner === valueNode.value && !unsafe.test(inner)) {
     segments = [{ start, end, value: inner, verbatim: true }];
-  } else if (quote === '"' && !ctx.markdown) {
+  } else if (quote === '"') {
     segments = decodeQuoted(inner, start);
   }
   if (!segments || segments.map((s) => s.value).join("") !== valueNode.value) {
     return undefined;
   }
   const md = createQuotedMarkdownSource(segments, start, end);
-  const strs = md.verbatim!.map(([s, e]) => createStr(s, e, lineCounter, source));
+  const strs = md.verbatim!.map((v) => createStr(v.start, v.end, lineCounter, source));
   if (strs.length === 0) {
     return undefined;
   }
@@ -501,7 +593,7 @@ const collectScalar = (valueNode: Node | null, ctx: WalkContext): void => {
   //   持つため value/range から除外し、fix の対象外にする。
   // - quoted scalar: range が引用符を含むため value と一致しない。quoted オプションが
   //   有効なときに限り、引用符の内側を解いて (decodeQuoted)、値の文字が源文にそのまま
-  //   現れる区間だけを Str にする。JSON のエスケープは (先頭・末尾も) Break になる。fix は postProcess で外す。
+  //   現れる区間だけを Str にする。JSON のエスケープは Break になる。fix は postProcess で外す。
   // - その他の不一致ケース: 除外。
   let strs: CollectedStr[] = [];
   let md: MarkdownSource | null = null;
@@ -656,7 +748,6 @@ class YamlKeysProcessor {
           lineCounter,
           source: text,
           quoted: entry?.quoted ?? false,
-          markdown,
           collected: [],
           quotedRanges: [],
         };
@@ -676,7 +767,7 @@ class YamlKeysProcessor {
               ),
             )
           : collected.map(({ strs, md }) => {
-              const kids = fillGaps(strs, lineCounter, text, md.gapValue, md.inner);
+              const kids = fillGaps(strs, lineCounter, text, md, md.inner);
               const range: [number, number] = [kids[0].range[0], kids[kids.length - 1].range[1]];
               return {
                 type: "Paragraph",
