@@ -203,7 +203,7 @@ module.exports = {
 インストール (タグ固定を推奨する):
 
 ```sh
-npm install -D github:ansanloms/textlint-plugin-yaml-keys#0.4.0
+npm install -D github:ansanloms/textlint-plugin-yaml-keys#0.5.0
 ```
 
 `.textlintrc.js`:
