@@ -47,6 +47,7 @@ jobs:
             exit "$rc"
           fi
           jq -e '[.[] | select(.filePath | endswith("file.yaml")) | .messages | length] | add == 2' result.json
+          jq -e '[.[] | select(.filePath | endswith("file.json")) | .messages | length] | add == 1' result.json
           rm -f result.json
       - name: Smoke test with packed tarball
         run: |
@@ -63,6 +64,7 @@ jobs:
             exit "$rc"
           fi
           jq -e '[.[] | select(.filePath | endswith("file.yaml")) | .messages | length] | add == 2' result.json
+          jq -e '[.[] | select(.filePath | endswith("file.json")) | .messages | length] | add == 1' result.json
           rm -f result.json
       - name: Verify working tree is clean
         run: |

@@ -7,6 +7,7 @@ interface FileEntry {
 }
 interface PluginOptions {
     files?: FileEntry[];
+    extensions?: string[];
 }
 interface Loc {
     start: {
@@ -28,6 +29,7 @@ interface TxtNode {
 }
 declare class YamlKeysProcessor {
     private entries;
+    private extensions;
     private quotedRanges;
     constructor(options?: PluginOptions);
     availableExtensions(): string[];
