@@ -13,7 +13,7 @@ textlint の `Processor` プラグインとして動作する。`preProcess` で
 を組み立てる。既定では値を Markdown として解釈した AST (`Document > Paragraph > Str` など) になり、`markdown: false` の場合は
 `Document > Paragraph > Str` だけの AST になる。これにより textlint の各ルールが YAML の値テキストに対して働く。既定ではインラインコード、コードブロック、Html などの Markdown の要素はチェック対象から外れる (`markdown` オプションの節を参照)。
 
-対応拡張子は `.yaml` / `.yml`。
+対応拡張子は `.yaml` / `.yml`。`extensions` オプションで足せる (`extensions` オプションの節を参照)。
 
 ## `files` オプション
 
@@ -63,6 +63,29 @@ module.exports = {
 
 // 移行後
 { files: [{ keys: ["description"], markdown: false }] }
+```
+
+## `extensions` オプション
+
+トップレベルのオプション。`.yaml` / `.yml` に加えて、このプラグインが扱う拡張子を足す。既定は `[]`。JSON は YAML の部分集合なので、`.json` を足せば JSON の値も検査できる。
+
+- 各要素は `.` で始まる 2 文字以上の文字列にする。違反するとエラーになる。理由: textlint は拡張子を `endsWith` で照合するので、`"json"` を許すと `.geojson` にも当たる。
+- JSON の文字列はすべて引用符付きなので、`files` の要素に `quoted: true` が要る。
+- 他の plugin が扱う拡張子と重ねない。`.md` を足すと、textlint 標準の Markdown 処理と競合する。
+- `files` の `include` を付けないと、足した拡張子のファイルすべて (`package.json` など) に要素が当たる。拡張子ごとに `include` で分ける。
+
+```js
+module.exports = {
+  plugins: {
+    "@ansanloms/textlint-plugin-yaml-keys": {
+      extensions: [".json"],
+      files: [
+        { include: ["**/*.{yaml,yml}"], keys: ["description"] },
+        { include: ["docs/**/*.json"], keys: ["description"], quoted: true },
+      ],
+    },
+  },
+};
 ```
 
 ## `keys` オプション

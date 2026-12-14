@@ -39,6 +39,43 @@ test("availableExtensions は .yaml / .yml", () => {
   assert.deepEqual(new Processor().availableExtensions(), [".yaml", ".yml"]);
 });
 
+test("extensions を足すと availableExtensions に加わり、重複は除かれる", () => {
+  assert.deepEqual(new Processor({ extensions: [] }).availableExtensions(), [".yaml", ".yml"]);
+  assert.deepEqual(new Processor({ extensions: [".json"] }).availableExtensions(), [
+    ".yaml",
+    ".yml",
+    ".json",
+  ]);
+  assert.deepEqual(
+    new Processor({ extensions: [".yaml", ".json", ".json"] }).availableExtensions(),
+    [".yaml", ".yml", ".json"],
+  );
+});
+
+for (const [name, value] of [
+  ["配列でない", ".json"],
+  ["要素が文字列でない", [1]],
+  ["ドットで始まらない", ["json"]],
+  ["ドットだけ", ["."]],
+  ["空文字列", [""]],
+] as const) {
+  test(`extensions が不正ならエラーにする: ${name}`, () => {
+    assert.throws(() => new Processor({ extensions: value as unknown as string[] }), /extensions/);
+  });
+}
+
+test("extensions で足した .json の文書を quoted: true で抽出できる", () => {
+  const p = new Processor({
+    extensions: [".json"],
+    files: [{ keys: ["description"], markdown: false, quoted: true }],
+  });
+  const ast = p.processor(".json").preProcess('{"description": "説明です"}') as unknown as Ast;
+  assert.deepEqual(
+    ast.children.flatMap((c) => c.children.map((s) => s.value)),
+    ["説明です"],
+  );
+});
+
 test("キー未指定なら何も抽出しない", () => {
   assert.deepEqual(values("description: hello\n"), []);
   assert.deepEqual(values("description: hello\n", []), []);

@@ -22,6 +22,7 @@ interface FileEntry {
 
 interface PluginOptions {
   files?: FileEntry[];
+  extensions?: string[];
 }
 
 interface CompiledEntry {
@@ -481,6 +482,7 @@ const walk = (node: Node | null, currentPath: string[], ctx: WalkContext): void 
 
 class YamlKeysProcessor {
   private entries: CompiledEntry[];
+  private extensions: string[];
   // ファイルごとの、直近の preProcess で抽出した quoted scalar の内側の区間。
   // textlint の lint では preProcess と postProcess を別々の processor() 呼び出しから取り出すため、
   // processor() のクロージャではなくインスタンスに持つ。複数のファイルを並行して処理するので
@@ -497,6 +499,17 @@ class YamlKeysProcessor {
         );
       }
     }
+    const extensions: unknown = options.extensions ?? [];
+    // textlint は endsWith で plugin を選ぶので、"." の無い値は別の拡張子 (`.geojson` 等) にも当たる。
+    if (
+      !Array.isArray(extensions) ||
+      !extensions.every((e) => typeof e === "string" && e.startsWith(".") && e.length >= 2)
+    ) {
+      throw new Error(
+        '`extensions` オプションは、`.` で始まる 2 文字以上の文字列の配列で指定すること (例: `[".json"]`)。',
+      );
+    }
+    this.extensions = extensions as string[];
     this.entries = (options.files ?? []).map((entry) => ({
       include: entry.include ? compilePatterns(entry.include) : undefined,
       exclude: compilePatterns(entry.exclude ?? []),
@@ -507,7 +520,7 @@ class YamlKeysProcessor {
   }
 
   availableExtensions(): string[] {
-    return [".yaml", ".yml"];
+    return [...new Set([".yaml", ".yml", ...this.extensions])];
   }
 
   // 先頭から見て最初に当たった要素を返す。filePath が無いときは include を持たない要素だけが当たる。
