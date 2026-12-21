@@ -35,13 +35,13 @@
   },
   "dependencies": {
     "@textlint/markdown-to-ast": "16.1.4",
-    "minimatch": "11.0.10",
+    "minimatch": "11.0.13",
     "yaml": "2.9.1"
   },
   "devDependencies": {
-    "@types/node": "24.19.4",
-    "oxfmt": "0.81.0",
-    "oxlint": "1.96.0",
+    "@types/node": "24.19.5",
+    "oxfmt": "0.83.0",
+    "oxlint": "1.98.0",
     "typescript": "7.0.2"
   }
 }
